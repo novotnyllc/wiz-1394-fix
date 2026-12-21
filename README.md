@@ -92,27 +92,30 @@ Clone the repository (the entrypoint [`wiz_fix_1394.py`](./wiz_fix_1394.py) impo
 
 #### Fastest Workflow: One Command (`fix`)
 
-1. **Put the affected bulb (or wall switch) into pairing mode** — power-cycle 3–5× (no need to delete from the WiZ app, so rooms, names, fades, and accessories re-sync automatically from WiZ Cloud).
+Pass `--ssid` (and `--cidr` if your bulbs are on a separate IoT VLAN) to fix **all** `1.39.x` bulbs currently in pairing mode, or narrow to one bulb with `--ip` / `--mac` (or a strict allowlist with `--backup-dir`):
 
-2. **Run `fix`** (automatically detects your `homeId` and region from your other online WiZ bulbs, verifies the pairing bulb is on `1.39.x`, switches Wi-Fi to `WiZConfig_XXXX`, restores your home Wi-Fi, and verifies stability for 300s):
+```sh
+# Fix ALL 1.39.x bulbs currently in pairing mode (flat home Wi-Fi):
+python3 wiz_fix_1394.py fix --ssid "Your-IoT-2.4G" --return-ssid "YourHomeWiFi"
 
-   ```sh
-   # Fix 1 bulb already in pairing mode (flat home Wi-Fi):
-   python3 wiz_fix_1394.py fix --ssid "Your-IoT-2.4G" --return-ssid "YourHomeWiFi"
+# Fix ALL 1.39.x bulbs currently in pairing mode (separate IoT VLAN):
+python3 wiz_fix_1394.py fix --cidr 192.0.2.0/24 --ssid "Your-IoT-2.4G" --return-ssid "YourHomeWiFi"
 
-   # Fix 1 bulb already in pairing mode (separate IoT VLAN):
-   python3 wiz_fix_1394.py fix --cidr 192.0.2.0/24 --ssid "Your-IoT-2.4G" --return-ssid "YourHomeWiFi"
+# Fix ONE specific bulb by IP (auto-reads MAC/homeId/region, saves backup, fixes ONLY that bulb):
+python3 wiz_fix_1394.py fix --ip 192.0.2.41 --ssid "Your-IoT-2.4G" --return-ssid "YourHomeWiFi"
 
-   # Fix 1 specific bulb by IP (auto-reads MAC/homeId/region, saves backup, then fixes ONLY that bulb):
-   python3 wiz_fix_1394.py fix --ip 192.0.2.41 --ssid "Your-IoT-2.4G" --return-ssid "YourHomeWiFi"
-
-   # Fix multiple bulbs in pairing mode at once (use --count N or --all):
-   python3 wiz_fix_1394.py fix --all --cidr 192.0.2.0/24 --ssid "Your-IoT-2.4G" --return-ssid "YourHomeWiFi"
-   ```
-   - *(Why not by WiZ light name? WiZ bulbs do not store or expose their app display name over local UDP `38899` — names live only in WiZ Cloud / Home Assistant.)*
-   - When run interactively, `fix` prompts securely for your IoT Wi-Fi passphrase (hidden input, never stored in shell history). For unattended runs, pass `--password-file /path/to/pw.txt` or `--password-env WIZ_WIFI_PW` (via `printf 'Passphrase: '; IFS= read -rs WIZ_WIFI_PW; echo; export WIZ_WIFI_PW`) plus `--ack-open-ap`.
-   - Add `--dry-run` first to verify Wi-Fi scanning, `homeId`/`rgn` auto-detection, credentials, and SoftAP preflight without switching Wi-Fi.
-   - Optional flags: `--count N` (stop after exactly `N` bulbs), `--idle-timeout 30` (for `--all`), `--home-from <BULB_IP>`, `--home-id <ID> --reg <RGN>`, or `--manual-wifi` (with `--ip`).
+# Fix ONE specific bulb already in pairing mode by MAC (auto-detects homeId/region from LAN):
+python3 wiz_fix_1394.py fix --mac 444f8e000001 --cidr 192.0.2.0/24 --ssid "Your-IoT-2.4G" --return-ssid "YourHomeWiFi"
+```
+- **Automatic skipping of healthy bulbs:**
+  - Non-`1.39.x` bulbs (such as `1.38.0`) are always skipped unless `--allow-other-fw` is passed.
+  - `fix --ip <IP>`: if the bulb is already online, monitors it for 150s first (past both the ~44s and ~123s drop windows) and **skips it automatically if it stays online** (pass `--force` to bypass).
+  - `backup --cidr <SUBNET> --watch 3900`: monitors `1.39.x` bulbs already online at startup and **skips any that stay online for 150s**, saving backups only for bulbs that drop or wake from 60-minute sleep (pass `--include-healthy` to back up all `1.39.x` bulbs).
+  - `discover --cidr <SUBNET> --check`: tests all currently online `1.39.x` bulbs for 150s to show which ones are healthy vs dropping.
+- *(Why not by WiZ light name? WiZ bulbs do not store or expose their app display name over local UDP `38899` — names live only in WiZ Cloud / Home Assistant.)*
+- When run interactively, `fix` prompts securely for your IoT Wi-Fi passphrase (hidden input, never stored in shell history). For unattended runs, pass `--password-file /path/to/pw.txt` or `--password-env WIZ_WIFI_PW` (via `printf 'Passphrase: '; IFS= read -rs WIZ_WIFI_PW; echo; export WIZ_WIFI_PW`) plus `--ack-open-ap`.
+- Add `--dry-run` first to verify Wi-Fi scanning, `homeId`/`rgn` auto-detection, credentials, and SoftAP preflight without switching Wi-Fi.
+- Optional flags: `--backup-dir ./backups` (strict MAC allowlist), `--count N` (assert exactly `N` bulbs commit), `--idle-timeout 30`, `--home-from <BULB_IP>`, `--home-id <ID> --reg <RGN>`, or `--manual-wifi` (with `--ip` or `--mac`).
 
 #### Strict Allowlist Workflow (Auto-Discover & Back Up First)
 

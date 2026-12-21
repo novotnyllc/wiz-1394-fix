@@ -1022,10 +1022,40 @@ class TestVerificationAndCli(unittest.TestCase):
                 mock.patch("time.sleep", side_effect=lambda s: clock_w.__setitem__("t", clock_w["t"] + s)),
             ):
                 watch_res = udp.watch_and_backup_subnet(
-                    Path(td), cidr="192.0.2.0/24", watch_seconds=20.0, scan_interval=10.0
+                    Path(td), cidr="192.0.2.0/24", watch_seconds=20.0, scan_interval=10.0, include_healthy=True
                 )
             self.assertTrue(watch_res[TEST_MAC_1].ok)
             self.assertFalse(watch_res[TEST_MAC_2].ok)
+
+        # watch_and_backup_subnet skips healthy 1.39.4 bulb (online >= 150s) and backs up dropping bulb
+        clock_h = {"t": 0.0}
+        scan_round = {"n": 0}
+
+        def fake_scan_healthy_vs_drop(**kwargs: object) -> dict[str, udp.DiscoveredBulb]:
+            scan_round["n"] += 1
+            if scan_round["n"] == 1:
+                return {TEST_MAC_1: b_ok, TEST_MAC_2: b_fail}  # both online at t=0
+            # bulb 2 drops after t=0; bulb 1 stays online all 160s
+            return {TEST_MAC_1: b_ok}
+
+        def fake_udp_both_ok(ip: str, method: str, **kwargs: object) -> dict[str, object]:
+            if method == "getSystemConfig":
+                return {"mac": TEST_MAC_1 if ip == TEST_IP_1 else TEST_MAC_2, "fwVersion": "1.39.4", "homeId": TEST_HOME_ID, "rgn": "eu"}
+            return {"fadeIn": 0}
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(udp, "scan_lan_bulbs", side_effect=fake_scan_healthy_vs_drop),
+                mock.patch.object(udp, "wiz_udp_get", side_effect=fake_udp_both_ok),
+                mock.patch("time.monotonic", side_effect=lambda: clock_h["t"]),
+                mock.patch("time.sleep", side_effect=lambda s: clock_h.__setitem__("t", clock_h["t"] + s)),
+            ):
+                filtered = udp.watch_and_backup_subnet(
+                    Path(td), cidr="192.0.2.0/24", watch_seconds=160.0, scan_interval=20.0, healthy_threshold=150.0
+                )
+            self.assertNotIn(TEST_MAC_1, filtered)  # healthy -> skipped!
+            self.assertIn(TEST_MAC_2, filtered)     # dropped -> backed up!
+            self.assertTrue(filtered[TEST_MAC_2].ok)
 
         # --any-pairing: skips 1.38.0, retries bulb B after join timeout without premature idle-out,
         # and reports sweep_error when --count is unmet
@@ -1167,20 +1197,47 @@ class TestVerificationAndCli(unittest.TestCase):
             self.assertEqual(len(seen_targets), 1)
             self.assertEqual(seen_targets[0].ip, TEST_IP_2)
 
-    def test_cli_fix_default_single_and_by_ip_dry_run(self) -> None:
+    def test_cli_fix_implies_all_pairing_and_supports_mac_and_ip(self) -> None:
         fake_ctrl = mock.MagicMock()
         fake_ctrl.preflight.return_value = "macOS en0 (return network configured)"
 
-        # `fix` with no --ip/--all defaults to 1 pairing bulb
+        # `fix --ssid --cidr` (no --ip/--mac) implies ALL pairing 1.39.x bulbs (no arbitrary count=1)
+        captured_args: list[object] = []
+
+        def spy_batch(ns: object) -> int:
+            captured_args.append(ns)
+            return 0
+
+        with mock.patch.object(cli, "cmd_batch", side_effect=spy_batch):
+            rc_all = cli_entry.main(
+                [
+                    "fix",
+                    "--cidr",
+                    "192.0.2.0/24",
+                    "--ssid",
+                    "TestIoT",
+                    "--return-ssid",
+                    "HomeNet",
+                    "--open-network",
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(rc_all, 0)
+        self.assertTrue(getattr(captured_args[0], "any_pairing"))
+        self.assertIsNone(getattr(captured_args[0], "count"))
+
+        # `fix --mac` locks strictly onto that MAC and auto-resolves homeId/rgn
         with (
             mock.patch.dict(os.environ, {"TEST_WIZ_PW": "TestPassword123"}),
             mock.patch.object(cli, "resolve_home_config", return_value=(TEST_HOME_ID, "eu", 3)),
             mock.patch.object(cli, "create_wifi_controller", return_value=fake_ctrl),
             mock.patch.object(cli, "check_softap_address_conflict", return_value=None),
         ):
-            rc1 = cli_entry.main(
+            rc_mac = cli_entry.main(
                 [
                     "fix",
+                    "--mac",
+                    TEST_MAC_1,
                     "--cidr",
                     "192.0.2.0/24",
                     "--ssid",
@@ -1192,7 +1249,7 @@ class TestVerificationAndCli(unittest.TestCase):
                     "--dry-run",
                 ]
             )
-        self.assertEqual(rc1, 0)
+        self.assertEqual(rc_mac, 0)
 
         # `fix --ip` reads MAC/homeId/rgn directly from the target bulb
         with (
@@ -1205,7 +1262,7 @@ class TestVerificationAndCli(unittest.TestCase):
             mock.patch.object(cli, "create_wifi_controller", return_value=fake_ctrl),
             mock.patch.object(cli, "check_softap_address_conflict", return_value=None),
         ):
-            rc2 = cli_entry.main(
+            rc_ip = cli_entry.main(
                 [
                     "fix",
                     "--ip",
@@ -1219,7 +1276,7 @@ class TestVerificationAndCli(unittest.TestCase):
                     "--dry-run",
                 ]
             )
-        self.assertEqual(rc2, 0)
+        self.assertEqual(rc_ip, 0)
 
 
 if __name__ == "__main__":

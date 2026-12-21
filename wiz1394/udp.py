@@ -222,13 +222,12 @@ def check_firmware_affected(sys_cfg: dict[str, Any], allow_other_fw: bool = Fals
         )
 
 
-def backup_bulb_config(
+def _collect_backup_payload(
     ip: str,
     sys_cfg: dict[str, Any],
-    backup_dir: Path,
     allow_partial: bool = False,
-) -> tuple[Path, dict[str, Any]]:
-    """Read local config via safe UDP getters and atomically publish a backup JSON."""
+) -> tuple[str, dict[str, Any]]:
+    """Collect backup payload via read-only UDP getters without publishing to disk yet."""
     target_ip = validate_unicast_ipv4(ip)
     mac = parse_system_config_mac(sys_cfg)
     validate_home_id(sys_cfg.get("homeId"))
@@ -241,11 +240,7 @@ def backup_bulb_config(
         "getSystemConfig": sys_cfg,
     }
 
-    required_getters = ("getUserConfig",)
-    optional_getters = ("getAcc", "getModelConfig")
-    missing_optional: list[str] = []
-
-    for method in required_getters:
+    for method in ("getUserConfig",):
         try:
             backup[method] = wiz_udp_get(target_ip, method, timeout=1.5, retries=2)
         except (WizTimeoutError, WizMalformedReplyError):
@@ -260,7 +255,8 @@ def backup_bulb_config(
                 ) from exc
             backup[method] = {"_error": str(exc)}
 
-    for method in optional_getters:
+    missing_optional: list[str] = []
+    for method in ("getAcc", "getModelConfig"):
         try:
             backup[method] = wiz_udp_get(target_ip, method, timeout=1.5, retries=2)
         except WizError as exc:
@@ -273,6 +269,17 @@ def backup_bulb_config(
             f"{', '.join(missing_optional)}"
         )
 
+    return mac, backup
+
+
+def backup_bulb_config(
+    ip: str,
+    sys_cfg: dict[str, Any],
+    backup_dir: Path,
+    allow_partial: bool = False,
+) -> tuple[Path, dict[str, Any]]:
+    """Read local config via safe UDP getters and atomically publish a backup JSON."""
+    mac, backup = _collect_backup_payload(ip, sys_cfg, allow_partial=allow_partial)
     path = write_backup_atomic(backup_dir, mac, backup)
     return path, backup
 
@@ -285,10 +292,12 @@ def wait_for_ip_and_backup(
     poll_interval: float = 2.0,
     allow_other_fw: bool = False,
     allow_partial: bool = False,
-) -> BackupOutcome:
+) -> tuple[BackupOutcome, bool]:
     """
     Wait for a single bulb at `ip` to answer getSystemConfig (no MAC needed upfront),
     verify it is 1.39.x, and atomically save its local backup JSON.
+    Returns `(outcome, was_already_online)` so callers know whether the bulb was awake
+    at t=0 (candidate for healthy-skip check) or woke from sleep (already proven affected).
     """
     target_ip = validate_unicast_ipv4(ip)
     validate_non_negative_finite(max_wait, "max_wait")
@@ -298,6 +307,7 @@ def wait_for_ip_and_backup(
     deadline = start + max_wait
     next_progress = start + 30.0
     announced = False
+    was_already_online = True
 
     while True:
         try:
@@ -305,8 +315,9 @@ def wait_for_ip_and_backup(
             mac = parse_system_config_mac(sys_cfg)
             check_firmware_affected(sys_cfg, allow_other_fw=allow_other_fw)
             path, _ = backup_bulb_config(target_ip, sys_cfg, backup_dir, allow_partial=allow_partial)
-            return BackupOutcome(mac=mac, ip=target_ip, path=path)
+            return BackupOutcome(mac=mac, ip=target_ip, path=path), was_already_online
         except (WizTimeoutError, WizMalformedReplyError):
+            was_already_online = False
             now = time.monotonic()
             if now >= deadline:
                 raise WizTimeoutError(
@@ -620,33 +631,48 @@ def watch_and_backup_subnet(
     broadcast_addr: str | None = None,
     watch_seconds: float = 0.0,
     scan_interval: float = 15.0,
+    healthy_threshold: float = 150.0,
+    include_healthy: bool = False,
     allow_other_fw: bool = False,
     allow_partial: bool = False,
     max_workers: int = 8,
 ) -> dict[str, BackupOutcome]:
     """
-    Discover bulbs on a LAN/subnet and back up every matching bulb (1.39.x by default)
-    without requiring manual IP/MAC lists. Retains persistent per-bulb failures so
-    incomplete watches never report success.
+    Discover bulbs on a LAN/subnet and back up affected 1.39.x bulbs without requiring
+    manual IP/MAC lists.
+      - When watching (`watch_seconds >= healthy_threshold`) and `include_healthy=False`:
+        bulbs already online at t=0 are snapshotted in memory; if they stay continuously
+        online for `healthy_threshold`s (past both ~44s and ~123s drop windows), they are
+        classified as healthy and skipped (no backup file written). Bulbs that drop before
+        `healthy_threshold`s or wake up after t=0 are confirmed affected and written to disk.
+      - Retains persistent per-bulb failures so incomplete watches never exit 0.
     """
     validate_non_negative_finite(watch_seconds, "watch_seconds")
     validate_positive_finite(scan_interval, "scan_interval")
+    validate_non_negative_finite(healthy_threshold, "healthy_threshold")
+
+    filter_healthy = (not include_healthy) and watch_seconds >= healthy_threshold and healthy_threshold > 0
 
     saved: dict[str, BackupOutcome] = {}
     failed: dict[str, BackupOutcome] = {}
+    skipped_healthy: dict[str, str] = {}
+    skipped_other_fw: dict[str, tuple[str, str]] = {}
+    # Initial-online bulbs held in memory until proven healthy (stays up >= threshold) or affected (drops)
+    staged: dict[str, tuple[str, dict[str, Any], float, int]] = {}  # mac -> (ip, payload, first_seen, consec_miss)
     start = time.monotonic()
     deadline = start + watch_seconds
     next_progress = start + 60.0
     any_scan_ok = False
     last_scan_err: WizError | None = None
+    first_scan = True
 
-    def _backup_one(bulb: DiscoveredBulb) -> BackupOutcome:
+    def _collect_one(bulb: DiscoveredBulb) -> tuple[str, str, dict[str, Any] | None, str | None]:
         try:
             sys_cfg = get_system_config(bulb.ip, expected_mac=bulb.mac, timeout=1.5, retries=2)
-            path, _ = backup_bulb_config(bulb.ip, sys_cfg, backup_dir, allow_partial=allow_partial)
-            return BackupOutcome(mac=bulb.mac, ip=bulb.ip, path=path)
+            _, payload = _collect_backup_payload(bulb.ip, sys_cfg, allow_partial=allow_partial)
+            return bulb.mac, bulb.ip, payload, None
         except (WizError, ValueError, OSError, RuntimeError) as exc:
-            return BackupOutcome(mac=bulb.mac, ip=bulb.ip, error=str(exc))
+            return bulb.mac, bulb.ip, None, str(exc)
 
     while True:
         try:
@@ -657,31 +683,80 @@ def watch_and_backup_subnet(
             print(f"[!] Transient subnet scan error: {exc}")
             bulbs = {}
 
+        now = time.monotonic()
+
+        for b in bulbs.values():
+            if not allow_other_fw and not b.fw_version.startswith("1.39."):
+                skipped_other_fw[b.mac] = (b.ip, b.fw_version)
+
+        # Check staged initial-online bulbs: dropped => confirmed affected (flush to disk!);
+        # continuously online >= healthy_threshold => healthy (skip!).
+        if filter_healthy and not first_scan and staged:
+            for mac in list(staged):
+                ip, payload, first_seen, consec_miss = staged[mac]
+                if mac in bulbs:
+                    if (now - first_seen) >= healthy_threshold:
+                        del staged[mac]
+                        skipped_healthy[mac] = ip
+                        print(
+                            f"[*] Skipping {format_mac_label(mac)} ({ip}): stayed online "
+                            f"{int(now - first_seen)}s — already healthy."
+                        )
+                    else:
+                        staged[mac] = (bulbs[mac].ip, payload, first_seen, 0)
+                else:
+                    consec_miss += 1
+                    if consec_miss >= 2:
+                        path = write_backup_atomic(backup_dir, mac, payload)
+                        saved[mac] = BackupOutcome(mac=mac, ip=ip, path=path)
+                        failed.pop(mac, None)
+                        del staged[mac]
+                        print(
+                            f"[+] Confirmed affected (dropped after {int(now - first_seen)}s) — "
+                            f"backed up {format_mac_label(mac)} ({ip}): {path}"
+                        )
+                    else:
+                        staged[mac] = (ip, payload, first_seen, consec_miss)
+
         eligible = [
             b
             for b in bulbs.values()
-            if b.mac not in saved and (allow_other_fw or b.fw_version.startswith("1.39."))
+            if b.mac not in saved
+            and b.mac not in skipped_healthy
+            and b.mac not in staged
+            and (allow_other_fw or b.fw_version.startswith("1.39."))
         ]
         if eligible:
             workers = max(1, min(max_workers, len(eligible)))
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                for fut in as_completed([pool.submit(_backup_one, b) for b in eligible]):
-                    out = fut.result()
-                    if out.ok:
-                        saved[out.mac] = out
-                        failed.pop(out.mac, None)
-                        print(f"[+] Backed up {format_mac_label(out.mac)} ({out.ip}): {out.path}")
+                for fut in as_completed([pool.submit(_collect_one, b) for b in eligible]):
+                    mac, ip, payload, err = fut.result()
+                    if err is not None or payload is None:
+                        failed[mac] = BackupOutcome(mac=mac, ip=ip, error=err or "backup failed")
+                        print(f"[!] Backup attempt failed for {format_mac_label(mac)}: {err}")
+                    elif filter_healthy and first_scan:
+                        staged[mac] = (ip, payload, now, 0)
+                        failed.pop(mac, None)
+                        print(
+                            f"[*] Monitoring {format_mac_label(mac)} ({ip}) for {int(healthy_threshold)}s "
+                            "to verify whether it is healthy or drops..."
+                        )
                     else:
-                        failed[out.mac] = out
-                        print(f"[!] Backup attempt failed for {format_mac_label(out.mac)}: {out.error}")
+                        path = write_backup_atomic(backup_dir, mac, payload)
+                        saved[mac] = BackupOutcome(mac=mac, ip=ip, path=path)
+                        failed.pop(mac, None)
+                        reason = "woke from sleep" if filter_healthy else "online"
+                        print(f"[+] Backed up {format_mac_label(mac)} ({ip}, {reason}): {path}")
 
+        first_scan = False
         now = time.monotonic()
         if now >= deadline:
             break
         if now >= next_progress:
             print(
                 f"    watching subnet... ({int(now - start)}s/{int(watch_seconds)}s elapsed, "
-                f"{len(saved)} backed up, {len(failed)} pending retry)"
+                f"{len(saved)} affected backed up, {len(skipped_healthy)} healthy skipped, "
+                f"{len(staged)} monitoring, {len(failed)} retrying)"
             )
             next_progress = now + 60.0
         time.sleep(min(scan_interval, max(0.0, deadline - time.monotonic())))
@@ -689,9 +764,24 @@ def watch_and_backup_subnet(
     if not any_scan_ok and last_scan_err is not None:
         raise last_scan_err
 
+    print("\n=== Subnet Backup Summary ===")
+    for mac, out in saved.items():
+        print(f"  {format_mac_label(mac)} ({out.ip}): backed up -> {out.path}")
+    for mac, ip in skipped_healthy.items():
+        print(f"  {format_mac_label(mac)} ({ip}): skipped (already healthy, stayed online >= {int(healthy_threshold)}s)")
+    if skipped_other_fw:
+        fw_counts: dict[str, int] = {}
+        for _, fw in skipped_other_fw.values():
+            fw_counts[fw or "unknown"] = fw_counts.get(fw or "unknown", 0) + 1
+        summary_fw = ", ".join(f"{cnt}x {fw}" for fw, cnt in sorted(fw_counts.items()))
+        print(f"  skipped ({len(skipped_other_fw)} non-1.39.x bulb(s), not affected): {summary_fw}")
+    for mac, fail_out in failed.items():
+        if mac not in saved and mac not in skipped_healthy:
+            print(f"  {format_mac_label(mac)} ({fail_out.ip}): failed ({fail_out.error})")
+
     combined: dict[str, BackupOutcome] = dict(saved)
     for mac, fail_out in failed.items():
-        if mac not in combined:
+        if mac not in combined and mac not in skipped_healthy:
             combined[mac] = fail_out
     return combined
 

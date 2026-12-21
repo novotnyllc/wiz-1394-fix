@@ -79,6 +79,7 @@ class SweepResult:
 
     outcomes: dict[str, ProvisionOutcome]
     sweep_error: str | None = None
+    skipped: dict[str, str] | None = None
 
 
 def check_softap_address_conflict() -> str | None:
@@ -467,6 +468,7 @@ def run_auto_softap_provisioning(
     open_mode = open_pairing_home is not None
     pending: dict[str, ProvisionTarget] = {t.mac: t for t in (targets or [])}
     outcomes: dict[str, ProvisionOutcome] = {}
+    skipped: dict[str, str] = {}
     cooldown_until: dict[str, float] = {}
     resolved_ssids: set[str] = set()  # SSIDs confirmed completed or skipped non-1.39
     seen_candidate_ssids: set[str] = set()
@@ -582,6 +584,7 @@ def run_auto_softap_provisioning(
                         fw = str(dev_info.get("fw") or "")
                         if not allow_other_fw and not fw.startswith("1.39."):
                             resolved_ssids.add(cand_ssid)
+                            skipped[seen_mac] = f"firmware {fw!r} (not affected; only 1.39.x needs this fix)"
                             print(
                                 f"[*] Skipping '{cand_ssid}' ({format_mac_label(seen_mac)}): "
                                 f"firmware is {fw!r}, not 1.39.x (pass --allow-other-fw to include)."
@@ -599,6 +602,8 @@ def run_auto_softap_provisioning(
                     else:
                         if seen_mac not in pending:
                             cooldown_until[cand_ssid] = time.monotonic() + retry_cooldown
+                            if seen_mac not in outcomes:
+                                skipped[seen_mac] = "not in target allowlist"
                             print(
                                 f"[*] '{cand_ssid}' answered as non-pending {format_mac_label(seen_mac)}; "
                                 f"cooling down {int(retry_cooldown)}s."
@@ -678,4 +683,4 @@ def run_auto_softap_provisioning(
         )
         outcomes[mac] = ProvisionOutcome(mac=mac, status=status, ip=target.ip, error=reason)
 
-    return SweepResult(outcomes=outcomes, sweep_error=sweep_error)
+    return SweepResult(outcomes=outcomes, sweep_error=sweep_error, skipped=skipped or None)
