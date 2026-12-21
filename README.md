@@ -1,4 +1,4 @@
-# WiZ Firmware `1.39.x` 65-Minute Drop Loop — Root Cause Analysis & Local Fix
+# WiZ Firmware `1.39.x` Hourly Wi-Fi Disconnect Bug — Root Cause & Recovery Tool
 
 ## Summary
 
