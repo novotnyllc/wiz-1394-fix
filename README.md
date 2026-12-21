@@ -1,10 +1,28 @@
 # WiZ Firmware `1.39.x` 65-Minute Drop Loop — Root Cause Analysis & Local Fix
 
-This repository documents the exact firmware root cause of the **~65-minute Wi-Fi drop loop** affecting legacy-paired WiZ ESP32-C3 lights (`ESP25_SHRGB_01` and other models sharing the same `1.39.x` binary) after updating from `1.38.0` to `1.39.x`, along with a standalone Python tool ([`wiz_fix_1394.py`](./wiz_fix_1394.py)) for backing up, locally re-provisioning via SoftAP, and verifying stability.
+## Plain-English Summary
+
+**What is happening?**
+After updating to firmware **`1.39.x`** (such as `1.39.4`), some older WiZ lights get stuck in a loop where they connect to Wi-Fi for about **1–2 minutes**, go **offline for ~60 minutes**, come back for 1–2 minutes, and repeat forever. They are not crashing or rebooting, and your Wi-Fi router is not the problem.
+
+**Why does it happen?**
+A bug in firmware `1.39.x` misreads a normal IPv6 network setup event as a Wi-Fi disconnect. On lights that were originally set up using WiZ's older Bluetooth pairing mode, this false "disconnected" signal causes the light to turn on a 60-minute Bluetooth fallback mode. Because the chip only has one shared 2.4 GHz radio, continuous Bluetooth scanning drowns out Wi-Fi until the 60-minute timer expires — then Wi-Fi reconnects, IPv6 fires again, and the cycle starts over.
+
+**Who is affected?**
+- **Affected:** Lights running **`1.39.x`** that were originally paired with the older Bluetooth Mesh method (often lights set up a few years ago).
+- **Not affected:** Lights still on **`1.38.0`** (even old ones), and lights paired more recently via **Wi-Fi / Manual pairing**.
+
+**What can you do right now?**
+1. **If you still have older lights on `1.38.0`:** Don't reset them. Blocking their internet access on your router prevents them from auto-updating to `1.39.x` until WiZ releases a fixed firmware (`1.39.5+`).
+2. **If a light is already on `1.39.x` and dropping every hour:** Resetting that light and re-pairing it using **Wi-Fi / Manual pairing** (instead of Bluetooth) clears the legacy flag and stops the drop loop permanently.
+   - *Tip for multi-light wall switches:* Instead of flipping the wall switch 3–5 times (which resets every light on that circuit), delete **only the affected light** in the WiZ app while it is briefly online to reset just that one light.
+   - You can then re-add it via Manual/Wi-Fi pairing in the WiZ app, or use the standalone local recovery script ([`wiz_fix_1394.py`](./wiz_fix_1394.py)) included in this repo.
+
+The rest of this document covers the full technical diagnosis, firmware reverse engineering (`1.38.0` vs `1.39.4`), the one-line fix WiZ needs to ship, and step-by-step instructions for [`wiz_fix_1394.py`](./wiz_fix_1394.py).
 
 ---
 
-## Symptoms
+## Technical Details & Symptoms
 
 After updating from `1.38.0` to `1.39.x` (observed on `1.39.4`), affected lights enter a deterministic infinite loop:
 
