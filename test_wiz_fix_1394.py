@@ -11,15 +11,19 @@ import json
 import os
 import shutil
 import socket
+import ssl
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import wiz_fix_1394 as cli_entry
-from wiz1394 import backup, cli, crypto, errors, softap, udp, validation, verify, wifi
+from wiz1394 import backup, cli, crypto, errors, mqtt_reset, softap, udp, validation, verify, wifi
 
 # RFC 5737 TEST-NET-1 addresses and WiZ vendor OUI (44:4f:8e) with synthetic suffixes
 TEST_IP_1 = "192.0.2.41"
@@ -2119,6 +2123,118 @@ class TestVerificationAndCli(unittest.TestCase):
                     ["backup", "--ip", TEST_IP_1, "--mac", TEST_MAC_1, "--backup-dir", td]
                 )
             self.assertEqual(rc_bak_exp, 0)
+
+    def test_mqtt_reset_allowlist_fw_gate_and_confirm(self) -> None:
+        # CLI rejects missing or empty --mac
+        self.assertEqual(cli_entry.main(["mqtt-reset"]), 1)
+        self.assertEqual(cli_entry.main(["mqtt-reset", "--mac", ""]), 1)
+
+        if not shutil.which("openssl"):
+            self.skipTest("openssl CLI unavailable")
+
+        # Pick an ephemeral free localhost TCP port
+        probe_s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe_s.bind(("127.0.0.1", 0))
+        port = probe_s.getsockname()[1]
+        probe_s.close()
+
+        def _mqtt_str(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return struct.pack("!H", len(b)) + b
+
+        def _build_connect(mac: str) -> bytes:
+            # Protocol MQIsdp v3, flags=0xC2 (clean_session + username + password), keepalive=40
+            body = (
+                _mqtt_str("MQIsdp")
+                + bytes([3, 0xC2])
+                + struct.pack("!H", 40)
+                + _mqtt_str(f"{mac}_{TEST_HOME_ID}")
+                + _mqtt_str(mac)
+                + _mqtt_str("synthetic-test-pw")
+            )
+            return b"\x10" + mqtt_reset.encode_varint(len(body)) + body
+
+        def _build_subscribe(pkt_id: int, topic: str) -> bytes:
+            body = struct.pack("!H", pkt_id) + _mqtt_str(topic) + b"\x00"
+            return b"\x82" + mqtt_reset.encode_varint(len(body)) + body
+
+        result_box: dict[str, mqtt_reset.MqttResetOutcome] = {}
+
+        def _run_srv() -> None:
+            result_box.update(
+                mqtt_reset.run_mqtt_reset_listener(
+                    [TEST_MAC_1, TEST_MAC_2],
+                    listen_host="127.0.0.1",
+                    listen_port=port,
+                    timeout=10.0,
+                    sync_init_wait=2.0,
+                    confirm_wait=2.0,
+                )
+            )
+
+        srv_t = threading.Thread(target=_run_srv, daemon=True)
+        srv_t.start()
+
+        # Wait until listener socket accepts TCP connections
+        client_ctx = ssl.create_default_context()
+        client_ctx.check_hostname = False
+        client_ctx.verify_mode = ssl.CERT_NONE
+
+        def _dial() -> ssl.SSLSocket:
+            for _ in range(50):
+                try:
+                    raw = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                    return client_ctx.wrap_socket(raw, server_hostname="eu.mqtt.wiz.world")
+                except OSError:
+                    time.sleep(0.05)
+            raise AssertionError("MQTT reset listener did not start in time")
+
+        # 1. Non-target bulb TEST_MAC_3 -> rejected with CONNACK 0x05
+        with _dial() as s3:
+            s3.sendall(_build_connect(TEST_MAC_3))
+            connack3 = s3.recv(4)
+            self.assertEqual(connack3, b"\x20\x02\x00\x05")
+
+        # 2. Target TEST_MAC_2 reporting 1.38.0 -> skipped_fw (no reset sent)
+        with _dial() as s2:
+            s2.sendall(_build_connect(TEST_MAC_2))
+            self.assertEqual(s2.recv(4), b"\x20\x02\x00\x00")
+            s2.sendall(_build_subscribe(1, f"OP/pro/{TEST_HOME_ID}/devices/{TEST_MAC_2}"))
+            self.assertEqual(s2.recv(5), b"\x90\x03\x00\x01\x00")
+            sync_old = json.dumps({"method": "syncInit", "params": {"fwVersion": "1.38.0"}}).encode()
+            s2.sendall(mqtt_reset.build_mqtt_publish(f"DEV/pro/{TEST_MAC_2}", sync_old))
+            s2.settimeout(2.0)
+            self.assertEqual(s2.recv(4096), b"")  # closed cleanly without reset
+
+        # 3. Target TEST_MAC_1 reporting 1.39.4 -> receives reset PUBLISH and confirms
+        with _dial() as s1:
+            s1.sendall(_build_connect(TEST_MAC_1))
+            self.assertEqual(s1.recv(4), b"\x20\x02\x00\x00")
+            op_topic = f"OP/pro/{TEST_HOME_ID}/devices/{TEST_MAC_1}"
+            s1.sendall(_build_subscribe(2, op_topic))
+            self.assertEqual(s1.recv(5), b"\x90\x03\x00\x02\x00")
+            sync_139 = json.dumps({"method": "syncInit", "params": {"fwVersion": "1.39.4"}}).encode()
+            s1.sendall(mqtt_reset.build_mqtt_publish(f"DEV/pro/{TEST_MAC_1}", sync_139))
+            s1.settimeout(3.0)
+            pkt = s1.recv(4096)
+            self.assertEqual(pkt[0], 0x30)
+            rem, hdr_end = mqtt_reset.decode_varint(pkt, 1)
+            assert rem is not None and hdr_end is not None
+            body = pkt[hdr_end : hdr_end + rem]
+            topic_rx, idx = mqtt_reset.read_utf8_field(body, 0)
+            self.assertEqual(topic_rx, op_topic)
+            rpc = json.loads(body[idx:].decode("utf-8"))
+            self.assertEqual(rpc["method"], "reset")
+            self.assertEqual(rpc["id"], 1)
+            ack = json.dumps({"method": "reset", "id": 1, "result": {"success": True}}).encode()
+            s1.sendall(mqtt_reset.build_mqtt_publish(f"DEV/pro/{TEST_MAC_1}", ack))
+
+        srv_t.join(timeout=5.0)
+        self.assertFalse(srv_t.is_alive())
+        self.assertEqual(result_box[TEST_MAC_1].status, "reset_confirmed")
+        self.assertEqual(result_box[TEST_MAC_1].fw_version, "1.39.4")
+        self.assertEqual(result_box[TEST_MAC_2].status, "skipped_fw")
+        self.assertNotIn(TEST_MAC_3, result_box)
 
 
 if __name__ == "__main__":
