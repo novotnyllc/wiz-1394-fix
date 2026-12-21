@@ -90,28 +90,29 @@ Once one or more bulbs are in pairing mode (`WiZConfig_XXXX`), you can either re
 
 Clone the repository (the entrypoint [`wiz_fix_1394.py`](./wiz_fix_1394.py) imports the companion pure-stdlib [`wiz1394/`](./wiz1394) package; no third-party packages required, Python 3.10+). Supports automatic subnet discovery and hands-free `--auto-wifi` switching on **macOS** (stock CoreWLAN + `networksetup`) and **Linux** (`nmcli`) — **no manual IP addresses, MAC addresses, or `homeId` lookups needed.**
 
-#### Fastest Workflow: Flip Bulbs Into Pairing Mode & Run One Command
+#### Fastest Workflow: One Command (`fix`)
 
-1. **Put the affected bulb(s) or wall switch into pairing mode** (power-cycle 3–5× — no need to delete them from the WiZ app, so rooms, names, fades, and accessories re-sync automatically from WiZ Cloud).
+1. **Put the affected bulb (or wall switch) into pairing mode** — power-cycle 3–5× (no need to delete from the WiZ app, so rooms, names, fades, and accessories re-sync automatically from WiZ Cloud).
 
-2. **Run `--any-pairing` batch recovery** (automatically detects your `homeId` and region from any other online WiZ bulb on your network, checks each pairing bulb is on `1.39.x`, switches Wi-Fi to each `WiZConfig_XXXX` AP in turn, restores your home Wi-Fi, and verifies all fixed bulbs in one shared 300-second window):
+2. **Run `fix`** (automatically detects your `homeId` and region from your other online WiZ bulbs, verifies the pairing bulb is on `1.39.x`, switches Wi-Fi to `WiZConfig_XXXX`, restores your home Wi-Fi, and verifies stability for 300s):
+
    ```sh
-   # Flat home Wi-Fi (same subnet):
-   python3 wiz_fix_1394.py batch \
-     --any-pairing \
-     --ssid "Your-IoT-2.4G" \
-     --return-ssid "YourHomeWiFi"
+   # Fix 1 bulb already in pairing mode (flat home Wi-Fi):
+   python3 wiz_fix_1394.py fix --ssid "Your-IoT-2.4G" --return-ssid "YourHomeWiFi"
 
-   # Separate IoT VLAN (pass your IoT subnet CIDR):
-   python3 wiz_fix_1394.py batch \
-     --any-pairing \
-     --cidr 192.0.2.0/24 \
-     --ssid "Your-IoT-2.4G" \
-     --return-ssid "YourHomeWiFi"
+   # Fix 1 bulb already in pairing mode (separate IoT VLAN):
+   python3 wiz_fix_1394.py fix --cidr 192.0.2.0/24 --ssid "Your-IoT-2.4G" --return-ssid "YourHomeWiFi"
+
+   # Fix 1 specific bulb by IP (auto-reads MAC/homeId/region, saves backup, then fixes ONLY that bulb):
+   python3 wiz_fix_1394.py fix --ip 192.0.2.41 --ssid "Your-IoT-2.4G" --return-ssid "YourHomeWiFi"
+
+   # Fix multiple bulbs in pairing mode at once (use --count N or --all):
+   python3 wiz_fix_1394.py fix --all --cidr 192.0.2.0/24 --ssid "Your-IoT-2.4G" --return-ssid "YourHomeWiFi"
    ```
-   - When run interactively, it prompts securely for your IoT Wi-Fi passphrase (hidden input, never stored in shell history). For unattended/scripted runs, pass `--password-file /path/to/pw.txt` or `--password-env WIZ_WIFI_PW` (using `printf 'Passphrase: '; IFS= read -rs WIZ_WIFI_PW; echo; export WIZ_WIFI_PW`) plus `--ack-open-ap`.
+   - *(Why not by WiZ light name? WiZ bulbs do not store or expose their app display name over local UDP `38899` — names live only in WiZ Cloud / Home Assistant.)*
+   - When run interactively, `fix` prompts securely for your IoT Wi-Fi passphrase (hidden input, never stored in shell history). For unattended runs, pass `--password-file /path/to/pw.txt` or `--password-env WIZ_WIFI_PW` (via `printf 'Passphrase: '; IFS= read -rs WIZ_WIFI_PW; echo; export WIZ_WIFI_PW`) plus `--ack-open-ap`.
    - Add `--dry-run` first to verify Wi-Fi scanning, `homeId`/`rgn` auto-detection, credentials, and SoftAP preflight without switching Wi-Fi.
-   - Optional guardrails: `--count N` (stop after exactly `N` bulbs), `--idle-timeout 30` (stop after 30s with no new `WiZConfig_*` APs), `--home-from <BULB_IP>` (read `homeId`/`rgn` from one specific bulb), or `--home-id <ID> --reg <RGN>`.
+   - Optional flags: `--count N` (stop after exactly `N` bulbs), `--idle-timeout 30` (for `--all`), `--home-from <BULB_IP>`, `--home-id <ID> --reg <RGN>`, or `--manual-wifi` (with `--ip`).
 
 #### Strict Allowlist Workflow (Auto-Discover & Back Up First)
 

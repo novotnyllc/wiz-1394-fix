@@ -1167,6 +1167,60 @@ class TestVerificationAndCli(unittest.TestCase):
             self.assertEqual(len(seen_targets), 1)
             self.assertEqual(seen_targets[0].ip, TEST_IP_2)
 
+    def test_cli_fix_default_single_and_by_ip_dry_run(self) -> None:
+        fake_ctrl = mock.MagicMock()
+        fake_ctrl.preflight.return_value = "macOS en0 (return network configured)"
+
+        # `fix` with no --ip/--all defaults to 1 pairing bulb
+        with (
+            mock.patch.dict(os.environ, {"TEST_WIZ_PW": "TestPassword123"}),
+            mock.patch.object(cli, "resolve_home_config", return_value=(TEST_HOME_ID, "eu", 3)),
+            mock.patch.object(cli, "create_wifi_controller", return_value=fake_ctrl),
+            mock.patch.object(cli, "check_softap_address_conflict", return_value=None),
+        ):
+            rc1 = cli_entry.main(
+                [
+                    "fix",
+                    "--cidr",
+                    "192.0.2.0/24",
+                    "--ssid",
+                    "TestIoT",
+                    "--return-ssid",
+                    "HomeNet",
+                    "--password-env",
+                    "TEST_WIZ_PW",
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(rc1, 0)
+
+        # `fix --ip` reads MAC/homeId/rgn directly from the target bulb
+        with (
+            mock.patch.dict(os.environ, {"TEST_WIZ_PW": "TestPassword123"}),
+            mock.patch.object(
+                cli,
+                "get_system_config",
+                return_value={"mac": TEST_MAC_1, "homeId": TEST_HOME_ID, "rgn": "eu", "fwVersion": "1.39.4"},
+            ),
+            mock.patch.object(cli, "create_wifi_controller", return_value=fake_ctrl),
+            mock.patch.object(cli, "check_softap_address_conflict", return_value=None),
+        ):
+            rc2 = cli_entry.main(
+                [
+                    "fix",
+                    "--ip",
+                    TEST_IP_1,
+                    "--ssid",
+                    "TestIoT",
+                    "--return-ssid",
+                    "HomeNet",
+                    "--password-env",
+                    "TEST_WIZ_PW",
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(rc2, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

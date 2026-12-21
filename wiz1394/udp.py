@@ -277,6 +277,53 @@ def backup_bulb_config(
     return path, backup
 
 
+def wait_for_ip_and_backup(
+    ip: str,
+    backup_dir: Path,
+    *,
+    max_wait: float = 3900.0,
+    poll_interval: float = 2.0,
+    allow_other_fw: bool = False,
+    allow_partial: bool = False,
+) -> BackupOutcome:
+    """
+    Wait for a single bulb at `ip` to answer getSystemConfig (no MAC needed upfront),
+    verify it is 1.39.x, and atomically save its local backup JSON.
+    """
+    target_ip = validate_unicast_ipv4(ip)
+    validate_non_negative_finite(max_wait, "max_wait")
+    validate_positive_finite(poll_interval, "poll_interval")
+
+    start = time.monotonic()
+    deadline = start + max_wait
+    next_progress = start + 30.0
+    announced = False
+
+    while True:
+        try:
+            sys_cfg = get_system_config(target_ip, expected_mac=None, timeout=1.0, retries=1)
+            mac = parse_system_config_mac(sys_cfg)
+            check_firmware_affected(sys_cfg, allow_other_fw=allow_other_fw)
+            path, _ = backup_bulb_config(target_ip, sys_cfg, backup_dir, allow_partial=allow_partial)
+            return BackupOutcome(mac=mac, ip=target_ip, path=path)
+        except (WizTimeoutError, WizMalformedReplyError):
+            now = time.monotonic()
+            if now >= deadline:
+                raise WizTimeoutError(
+                    f"Timed out after {int(max_wait)}s waiting for bulb at {target_ip} to wake up"
+                )
+            if not announced:
+                print(
+                    f"[*] Bulb at {target_ip} is currently offline (likely in 60-minute sleep). "
+                    "Waiting for wakeup (or power-cycle it once to wake immediately)..."
+                )
+                announced = True
+            elif now >= next_progress:
+                print(f"    still waiting for {target_ip}... ({int(now - start)}s elapsed)")
+                next_progress = now + 30.0
+            time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+
+
 def _validate_target_pairs(targets: list[tuple[str, str]]) -> dict[str, str]:
     if not targets:
         raise ValueError("At least one (ip, mac) target is required")

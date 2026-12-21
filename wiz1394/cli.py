@@ -30,6 +30,7 @@ from .udp import (
     get_system_config,
     resolve_home_config,
     scan_lan_bulbs,
+    wait_for_ip_and_backup,
     watch_and_backup_subnet,
 )
 from .validation import (
@@ -172,6 +173,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="command", required=True)
 
+    # 0. fix (simplest all-in-one entrypoint for 1 bulb or N bulbs)
+    p_fix = sub.add_parser(
+        "fix",
+        help="Simplest all-in-one fix: fix 1 pairing bulb (default), --ip <IP>, --count N, or --all.",
+    )
+    fix_mode = p_fix.add_mutually_exclusive_group()
+    fix_mode.add_argument(
+        "--ip",
+        help="Target one bulb by IP (auto-reads MAC/homeId/region, saves backup, then guides & provisions that exact bulb)",
+    )
+    fix_mode.add_argument(
+        "--all",
+        action="store_true",
+        help="Fix all 1.39.x bulbs currently in pairing mode (stops after --idle-timeout)",
+    )
+    fix_mode.add_argument(
+        "--count",
+        type=int,
+        help="Fix exactly N 1.39.x bulbs currently in pairing mode (default when neither --ip nor --all is given: 1)",
+    )
+    p_fix.add_argument("--backup-dir", default="./backups", help="Directory for automatic backup when using --ip (default: ./backups)")
+    p_fix.add_argument("--wait-wakeup", type=float, default=3900.0, help="Max seconds to wait for --ip bulb wakeup")
+    p_fix.add_argument("--home-id", type=int, help="Explicit WiZ homeId (auto-detected from LAN bulbs by default)")
+    p_fix.add_argument("--home-from", help="IP of one online WiZ bulb to read homeId/region from")
+    p_fix.add_argument("--idle-timeout", type=float, default=30.0, help="Idle stop seconds for --all (default: 30)")
+    p_fix.add_argument("--wait-timeout", type=float, default=None, help="Seconds to wait for SoftAP (default: 300)")
+    p_fix.add_argument("--allow-other-fw", action="store_true", help="Allow fixing non-1.39.x firmware")
+    p_fix.add_argument("--allow-partial-backup", action="store_true", help="Continue --ip backup if getUserConfig fails")
+    p_fix.add_argument("--manual-wifi", action="store_true", help="Switch Wi-Fi manually instead of using auto-Wi-Fi")
+    _add_shared_provisioning_args(p_fix)
+    _add_auto_wifi_args(p_fix, required=True)
+
     # 1. discover
     p_disc = sub.add_parser(
         "discover",
@@ -278,6 +311,144 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--interval", type=int, default=10, help="Poll interval in seconds (default: 10)")
 
     return p
+
+
+def cmd_fix(args: argparse.Namespace) -> int:
+    """
+    Simplest all-in-one entrypoint:
+      - `fix --ssid ...`            -> fixes 1 bulb already in pairing mode (auto-detects homeId/rgn)
+      - `fix --ip <IP> --ssid ...`  -> auto-backs up that IP (reading MAC/homeId/rgn), then fixes ONLY that bulb
+      - `fix --count N` / `--all`   -> fixes N or all pairing 1.39.x bulbs hands-free
+    """
+    use_auto_wifi = not args.manual_wifi
+    if not use_auto_wifi and (args.wifi_interface or args.return_ssid or args.scan_all_wizconfig):
+        raise ValueError("--wifi-interface, --return-ssid, and --scan-all-wizconfig cannot be used with --manual-wifi")
+    if args.cidr and args.broadcast:
+        raise ValueError("Specify at most one of --cidr or --broadcast")
+
+    if args.ip:
+        if args.home_id is not None or args.home_from is not None:
+            raise ValueError("--home-id and --home-from are not needed with --ip (read directly from the bulb)")
+        if args.verify_seconds < 0:
+            raise ValueError("--verify-seconds must be >= 0")
+        target_ip = validate_unicast_ipv4(args.ip)
+        cidr = str(validate_local_cidr(args.cidr)) if args.cidr else None
+        broadcast = validate_broadcast_ipv4(args.broadcast) if args.broadcast else None
+        validate_non_negative_finite(args.wait_wakeup, "--wait-wakeup")
+        wait_timeout = (
+            validate_positive_finite(args.wait_timeout, "--wait-timeout")
+            if args.wait_timeout is not None
+            else 300.0
+        )
+
+        if args.dry_run:
+            cfg = get_system_config(target_ip, expected_mac=None, timeout=2.0, retries=2)
+            from .udp import check_firmware_affected
+
+            check_firmware_affected(cfg, allow_other_fw=args.allow_other_fw)
+            mac = normalize_mac(str(cfg["mac"]))
+            hid = validate_home_id(cfg.get("homeId"))
+            raw_reg = args.reg if args.reg is not None else cfg.get("rgn")
+            if not raw_reg:
+                raise ValueError("Bulb did not report 'rgn'; pass --reg explicitly.")
+            reg = validate_region(raw_reg)
+            env, _, _, _, _, wifi_summary = _prepare_provisioning(
+                [(hid, reg)], args, use_auto_wifi=use_auto_wifi
+            )
+            print(
+                f"[+] Dry-run OK: {format_mac_label(mac)} at {target_ip}, env={env!r}, reg={reg!r}, "
+                f"{wifi_summary}, SoftAP preflight clear."
+            )
+            return 0
+
+        # Pre-check Wi-Fi & credentials before touching backup/wakeup
+        password = read_wifi_password(
+            args.ssid,
+            password_env=args.password_env,
+            password_file=args.password_file,
+            open_network=args.open_network,
+        )
+        env = validate_env(args.env)
+        conflict = check_softap_address_conflict()
+        if conflict:
+            raise WizTransportError(conflict)
+        wifi: WifiController | None = None
+        if use_auto_wifi:
+            wifi = create_wifi_controller(interface=args.wifi_interface, return_ssid=args.return_ssid)
+            wifi.preflight()
+
+        if not _confirm_open_ap(args.ack_open_ap):
+            return 1
+
+        bak_out = wait_for_ip_and_backup(
+            target_ip,
+            Path(args.backup_dir),
+            max_wait=args.wait_wakeup,
+            allow_other_fw=args.allow_other_fw,
+            allow_partial=args.allow_partial_backup,
+        )
+        assert bak_out.path is not None
+        print(f"[+] Backed up {format_mac_label(bak_out.mac)} ({target_ip}) -> {bak_out.path}")
+        rec = load_backup_record(bak_out.path, expected_mac=bak_out.mac)
+        target = prepare_provision_targets({rec.mac: rec}, reg_override=args.reg)[0]
+        validate_provisioning_inputs(
+            args.ssid, password, target.home_id, env, target.reg, open_network=args.open_network
+        )
+
+        print(
+            f"\n[*] Put ONLY {format_mac_label(target.mac)} into pairing mode now\n"
+            "    (power-cycle 3-5x to keep rooms/fades in WiZ Cloud, or delete that bulb in the WiZ app).\n"
+            "    Watching for its WiZConfig_XXXX SoftAP automatically..."
+        )
+
+        cidr = str(validate_local_cidr(args.cidr)) if args.cidr else None
+        broadcast = validate_broadcast_ipv4(args.broadcast) if args.broadcast else None
+        sweep_err: str | None = None
+        if wifi is None:
+            outcome = run_manual_softap_provisioning(
+                target=target,
+                ssid=args.ssid,
+                password=password,
+                env=env,
+                open_network=args.open_network,
+                wait_timeout=wait_timeout,
+            )
+            outcomes = {target.mac: outcome}
+            if sys.stdin.isatty():
+                input("\nReconnect this computer to your normal LAN, then press Enter...")
+        else:
+            sweep = run_auto_softap_provisioning(
+                targets=[target],
+                ssid=args.ssid,
+                password=password,
+                env=env,
+                wifi=wifi,
+                open_network=args.open_network,
+                wait_timeout=wait_timeout,
+                scan_all_wizconfig=args.scan_all_wizconfig,
+            )
+            outcomes = sweep.outcomes
+            sweep_err = sweep.sweep_error
+
+        return _finalize_provisioned_targets(
+            {target.mac: target},
+            outcomes,
+            cidr=cidr,
+            broadcast=broadcast,
+            verify_seconds=args.verify_seconds,
+            allow_manual_ip_prompt=(wifi is None),
+            sweep_error=sweep_err,
+        )
+
+    # Zero-IP pairing mode: default to count=1 (single bulb!) unless --all or --count N is given
+    if not use_auto_wifi:
+        raise ValueError("--manual-wifi requires --ip (or use 'provision' with a backup file)")
+    args.any_pairing = True
+    args.backups = None
+    args.backup_dir = None
+    if not args.all and args.count is None:
+        args.count = 1
+    return cmd_batch(args)
 
 
 def cmd_discover(args: argparse.Namespace) -> int:
@@ -834,6 +1005,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.command == "fix":
+            return cmd_fix(args)
         if args.command == "discover":
             return cmd_discover(args)
         if args.command == "backup":
