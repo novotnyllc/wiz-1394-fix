@@ -4,14 +4,14 @@
 
 **What is happening:** After updating to firmware `1.39.x` (such as `1.39.4`), affected WiZ lights connect to Wi-Fi for ~1–2 minutes, drop offline for ~60 minutes, reconnect for ~1–2 minutes, and repeat indefinitely. They are not crashing or rebooting, and the issue is not caused by your router or access point.
 
-**Why it happens:** A bug in `1.39.x` treats a normal IPv6 address event (`IP_EVENT_GOT_IP6`) as a Wi-Fi disconnect. On lights originally paired with WiZ's older Bluetooth Mesh mode, that false disconnect triggers a 60-minute Bluetooth fallback scan. Because the ESP32-C3 shares one 2.4 GHz radio, continuous BLE scanning starves Wi-Fi RX until the 60-minute timer ends — then Wi-Fi reconnects, IPv6 fires again, and the loop repeats.
+**Why it happens:** A bug in `1.39.x` treats a normal IPv6 address event (`IP_EVENT_GOT_IP6`) as a Wi-Fi disconnect. Even on an IPv4-only network, the bulb generates its own IPv6 link-local address on every Wi-Fi join, so disabling IPv6 on your router will not avoid it. On lights originally paired with WiZ's older Bluetooth Mesh mode, that false disconnect triggers a 60-minute Bluetooth fallback scan. Because the ESP32-C3 shares one 2.4 GHz radio, continuous BLE scanning starves Wi-Fi RX until the 60-minute timer ends — then Wi-Fi reconnects, IPv6 fires again, and the loop repeats.
 
 **Who is affected:**
 - **Affected:** Lights on `1.39.x` originally paired via legacy Bluetooth Mesh (commonly older setups).
 - **Not affected:** Lights still on `1.38.0`, and lights paired via Wi-Fi / SoftAP.
 
 **Mitigation & fix:**
-1. **Lights still on `1.38.0`:** Leave them alone and block their WAN access until WiZ ships `1.39.5+` so they don't auto-update into the bug.
+1. **Lights still on `1.38.0`:** Leave them alone and block their WAN access until WiZ ships a firmware fix so they don't auto-update into the bug.
 2. **Lights already on `1.39.x`:** Reset and re-pair the light via **Wi-Fi / SoftAP** (not Bluetooth) to clear the legacy pairing flag (`pairInfo[1] → 0`).
    - On a multi-light wall switch, delete **only the affected light** in the WiZ app / WiZ Pro Dashboard while it is briefly online to reset just that single bulb without disturbing the rest of the circuit.
    - Re-add it via Manual/Wi-Fi pairing in the WiZ app, or use [`wiz_fix_1394.py`](./wiz_fix_1394.py) below.
@@ -89,7 +89,7 @@ When `pairInfo[1] == 1` and `IP_EVENT_GOT_IP6 (13)` sets `state = 1`:
 
 ---
 
-## The Firmware Fix (For WiZ `1.39.5+`)
+## The Firmware Fix (Upstream)
 
 In `sub_420E0A16`, restrict the `else` branch to actual disconnect / lost-IP events (`event_id == 4` `WIFI_EVENT_STA_DISCONNECTED` or `event_id == 5` `IP_EVENT_STA_LOST_IP`) instead of matching every `event_id != 12` (specifically ignoring `IP_EVENT_GOT_IP6 = 13`).
 
@@ -98,7 +98,7 @@ In `sub_420E0A16`, restrict the `else` branch to actual disconnect / lost-IP eve
 ## Local Workaround & Recovery Procedure
 
 ### What about lights still on `1.38.0`?
-Lights on `1.38.0` are **not affected** even if they have `pairInfo[1] == 1`. If you have legacy-paired `1.38.0` lights, blocking their WAN access until WiZ ships `1.39.5+` prevents them from auto-updating into the drop loop — you do not need to reset them.
+Lights on `1.38.0` are **not affected** even if they have `pairInfo[1] == 1`. If you have legacy-paired `1.38.0` lights, blocking their WAN access until WiZ ships a firmware fix prevents them from auto-updating into the drop loop — you do not need to reset them.
 
 ### Fixing lights already on `1.39.4` (clearing `pairInfo[1] → 0`)
 
