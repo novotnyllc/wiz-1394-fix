@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+*.pyo
+wiz_backup_*.json
+.DS_Store
