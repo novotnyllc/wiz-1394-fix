@@ -211,6 +211,8 @@ def _assert_softap_binding(
     wifi: WifiController | None,
     softap_ssid: str | None,
     expected_mac: str,
+    *,
+    already_verified_device: bool = False,
 ) -> None:
     if wifi is not None and softap_ssid is not None:
         if not is_softap_client_ip(wifi.get_interface_ipv4()):
@@ -223,9 +225,10 @@ def _assert_softap_binding(
                 raise WizTransportError(
                     f"SoftAP association shifted from '{softap_ssid}' to another network before mutation."
                 )
-        else:
-            # When OS redacts SSID, re-verify exact station MAC on /device right before mutation.
-            info = softap_http_request("GET", "/device", timeout=2.5, expect_json=True)
+        elif not already_verified_device:
+            # When OS redacts SSID and we have not just verified /device on this link,
+            # re-verify exact station MAC on /device right before mutation.
+            info = softap_http_request("GET", "/device", timeout=6.0, expect_json=True)
             _verify_softap_device_info(info, expected_mac)
 
 
@@ -233,6 +236,8 @@ def _send_and_confirm_complete(
     expected_mac: str,
     wifi: WifiController | None,
     softap_ssid: str | None,
+    *,
+    already_verified_device: bool = False,
 ) -> ProvisionStatus:
     """
     Send POST /complete.
@@ -242,9 +247,14 @@ def _send_and_confirm_complete(
         * Any subsequent failure after an ambiguous first /complete returns COMMIT_UNCONFIRMED
           so mandatory LAN identity verification still runs.
     """
-    _assert_softap_binding(wifi, softap_ssid, expected_mac)
+    _assert_softap_binding(
+        wifi,
+        softap_ssid,
+        expected_mac,
+        already_verified_device=already_verified_device,
+    )
     try:
-        softap_http_request("POST", "/complete", body={}, timeout=5.0, expect_json=False)
+        softap_http_request("POST", "/complete", body={}, timeout=8.0, expect_json=False)
         print("[+] SoftAP /complete acknowledged (HTTP 200).")
         return ProvisionStatus.PROVISIONED
     except (WizTransportError, WizTimeoutError) as first_exc:
@@ -253,7 +263,7 @@ def _send_and_confirm_complete(
     try:
         if wifi is not None and softap_ssid is not None and not wifi.verify_softap_link(softap_ssid):
             wifi.connect_softap(softap_ssid, dhcp_timeout=10.0)
-        info = softap_http_request("GET", "/device", timeout=2.5, expect_json=True)
+        info = softap_http_request("GET", "/device", timeout=6.0, expect_json=True)
         _verify_softap_device_info(info, expected_mac)
     except WizError:
         print("[*] SoftAP no longer confirmed for target MAC; treating commit as unconfirmed until LAN check.")
@@ -261,8 +271,8 @@ def _send_and_confirm_complete(
 
     print("[*] SoftAP still active for target MAC; retrying POST /complete once...")
     try:
-        _assert_softap_binding(wifi, softap_ssid, expected_mac)
-        softap_http_request("POST", "/complete", body={}, timeout=5.0, expect_json=False)
+        _assert_softap_binding(wifi, softap_ssid, expected_mac, already_verified_device=True)
+        softap_http_request("POST", "/complete", body={}, timeout=8.0, expect_json=False)
         print("[+] SoftAP /complete acknowledged on retry (HTTP 200).")
         return ProvisionStatus.PROVISIONED
     except WizError:
@@ -393,7 +403,12 @@ def provision_connected_softap(
         )
 
     print("[+] Bulb joined Wi-Fi (status=5). Sending POST /complete to commit NVS & exit SoftAP...")
-    commit_status = _send_and_confirm_complete(target.mac, wifi=wifi, softap_ssid=softap_ssid)
+    commit_status = _send_and_confirm_complete(
+        target.mac,
+        wifi=wifi,
+        softap_ssid=softap_ssid,
+        already_verified_device=True,
+    )
     return ProvisionOutcome(
         mac=target.mac,
         status=commit_status,

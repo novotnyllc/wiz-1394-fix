@@ -446,8 +446,8 @@ def run_mqtt_reset_listener(
                     )
                 else:
                     print(
-                        f"[*] {format_mac_label(mac)} ({peer_ip}): reset sent (disconnected before JSON-RPC ack; "
-                        "verify bulb is pulsing in WiZConfig_XXXX pairing mode)."
+                        f"[*] {format_mac_label(mac)} ({peer_ip}): reset sent (bulb disconnected before JSON-RPC ack — "
+                        "normal on 1.39.4 as Wi-Fi tears down during reset; allow ~60s after reboot for WiZConfig_XXXX SoftAP to appear)."
                     )
         except (OSError, ssl.SSLError, WizError):
             pass
