@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
+import re
 import shlex
+import stat
 import sys
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -54,12 +57,158 @@ from .verify import VerifyTarget, verify_rejoin_identity, verify_targets
 from .wifi import WifiController, create_wifi_controller
 
 
+MAX_DOTENV_BYTES = 16384
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _default_dotenv_paths() -> list[Path]:
+    cwd_env = Path.cwd() / ".env"
+    repo_env = Path(__file__).resolve().parent.parent / ".env"
+    paths = [cwd_env]
+    try:
+        if repo_env.parent.resolve() != cwd_env.parent.resolve():
+            paths.append(repo_env)
+    except OSError:
+        if repo_env != cwd_env:
+            paths.append(repo_env)
+    return paths
+
+
+def _parse_dotenv_value(raw_val: str, line_no: int) -> str:
+    val = raw_val.strip()
+    if not val:
+        return ""
+    if val[0] == "'":
+        if len(val) < 2 or val[-1] != "'":
+            raise ValueError(f".env line {line_no}: unterminated single-quoted value")
+        return val[1:-1]
+    if val[0] == '"':
+        if len(val) < 2 or val[-1] != '"':
+            raise ValueError(f".env line {line_no}: unterminated double-quoted value")
+        inner = val[1:-1]
+        out: list[str] = []
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\" and i + 1 < len(inner) and inner[i + 1] in ('"', "\\"):
+                out.append(inner[i + 1])
+                i += 2
+            elif ch == '"':
+                raise ValueError(f".env line {line_no}: unescaped double quote inside value")
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+    return val
+
+
+def load_dotenv_file(path: Path) -> dict[str, str]:
+    """Safely parse a local .env file without shell evaluation or symlink following."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Env file must be a regular file (not a symlink): {path}")
+    st = path.stat()
+    if st.st_size > MAX_DOTENV_BYTES:
+        raise ValueError(f"Env file exceeds {MAX_DOTENV_BYTES}-byte limit: {path}")
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise ValueError(f"Env file contains a UTF-8 BOM; save as plain UTF-8: {path}")
+    if b"\x00" in raw:
+        raise ValueError(f"Env file contains NUL bytes: {path}")
+
+    parsed: dict[str, str] = {}
+    for line_no, raw_line in enumerate(raw.decode("utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export") and len(line) > 6 and line[6].isspace():
+            line = line[6:].lstrip()
+        if "=" not in line:
+            raise ValueError(f".env line {line_no}: expected KEY=VALUE")
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        if not _ENV_KEY_RE.match(key):
+            raise ValueError(f".env line {line_no}: invalid variable name {key!r}")
+        parsed[key] = _parse_dotenv_value(raw_val, line_no)
+
+    if os.name == "posix" and parsed.get("WIZ_WIFI_PW"):
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & 0o077:
+            raise ValueError(
+                f"Refusing {path} containing WIZ_WIFI_PW with overly permissive permissions "
+                f"(mode {mode:04o}); run: chmod 600 {shlex.quote(str(path))}"
+            )
+    return parsed
+
+
+def _apply_env_defaults(args: argparse.Namespace) -> None:
+    dotenv_vals: dict[str, str] = {}
+    if not getattr(args, "no_env", False):
+        explicit_env = getattr(args, "env_file", None)
+        if explicit_env is not None:
+            if not explicit_env.strip():
+                raise ValueError("--env-file must not be empty")
+            env_path = Path(explicit_env.strip())
+            if not env_path.exists() and not env_path.is_symlink():
+                raise ValueError(f"Env file not found: {env_path}")
+            dotenv_vals = load_dotenv_file(env_path)
+        else:
+            for candidate in _default_dotenv_paths():
+                if candidate.exists() or candidate.is_symlink():
+                    dotenv_vals = load_dotenv_file(candidate)
+                    break
+
+    effective_env: dict[str, str] = {**dotenv_vals, **os.environ}
+    args._effective_env = effective_env
+
+    if args.command in ("fix", "batch", "provision"):
+        if args.ssid is None:
+            args.ssid = effective_env.get("WIZ_WIFI_SSID")
+        if not args.ssid:
+            raise ValueError("--ssid is required (or set WIZ_WIFI_SSID in .env / environment)")
+        if args.return_ssid is None and effective_env.get("WIZ_RETURN_SSID"):
+            args.return_ssid = effective_env["WIZ_RETURN_SSID"]
+        if args.wifi_interface is None and effective_env.get("WIZ_WIFI_INTERFACE"):
+            args.wifi_interface = effective_env["WIZ_WIFI_INTERFACE"]
+        if not args.ack_open_ap and effective_env.get("WIZ_ACK_OPEN_AP", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        ):
+            args.ack_open_ap = True
+        if args.verify_seconds is None:
+            raw_vs = effective_env.get("WIZ_VERIFY_SECONDS")
+            if raw_vs is not None and raw_vs.strip() != "":
+                try:
+                    args.verify_seconds = int(raw_vs.strip())
+                except ValueError as exc:
+                    raise ValueError(f"Invalid WIZ_VERIFY_SECONDS={raw_vs!r}; expected integer >= 0") from exc
+            else:
+                args.verify_seconds = 300
+        if args.cidr is None and args.broadcast is None and effective_env.get("WIZ_CIDR"):
+            args.cidr = effective_env["WIZ_CIDR"]
+    elif args.command == "discover":
+        if args.cidr is None and args.broadcast is None and effective_env.get("WIZ_CIDR"):
+            args.cidr = effective_env["WIZ_CIDR"]
+    elif args.command == "backup":
+        has_explicit = bool(args.auto or args.ip or args.mac or args.target)
+        if args.cidr is None and args.broadcast is None and not has_explicit and effective_env.get("WIZ_CIDR"):
+            args.cidr = effective_env["WIZ_CIDR"]
+    elif args.command == "verify":
+        has_explicit = bool(
+            args.ip or args.mac or args.target or args.backup or args.backups or args.backup_dir
+        )
+        if args.cidr is None and not has_explicit and effective_env.get("WIZ_CIDR"):
+            args.cidr = effective_env["WIZ_CIDR"]
+
+
 def read_wifi_password(
     ssid: str,
     password_env: str | None = None,
     password_file: str | None = None,
     open_network: bool = False,
+    env_map: Mapping[str, str] | None = None,
 ) -> str:
+    env_source = os.environ if env_map is None else env_map
     if open_network:
         if password_env or password_file:
             raise ValueError("--open-network cannot be combined with --password-env or --password-file")
@@ -67,7 +216,7 @@ def read_wifi_password(
     if password_env and password_file:
         raise ValueError("Specify at most one of --password-env or --password-file")
     if password_env:
-        val = os.environ.get(password_env)
+        val = env_source.get(password_env)
         if val is None:
             raise ValueError(f"Environment variable {password_env!r} is not set")
         return val
@@ -90,9 +239,13 @@ def read_wifi_password(
             )
         return lines[0]
 
+    if "WIZ_WIFI_PW" in env_source:
+        return env_source["WIZ_WIFI_PW"]
+
     if not sys.stdin.isatty():
         raise RuntimeError(
-            "Non-interactive stdin detected: supply --password-env, --password-file, or --open-network "
+            "Non-interactive stdin detected: supply WIZ_WIFI_PW in .env/environment, "
+            "--password-env, --password-file, or --open-network "
             "(refusing getpass fallback that could echo credentials)."
         )
     return getpass.getpass(f"Wi-Fi passphrase for '{ssid}': ")
@@ -130,23 +283,39 @@ def _confirm_open_ap(ack_open_ap: bool, *, open_pairing: bool = False) -> bool:
     return True
 
 
+def _add_env_args(p: argparse.ArgumentParser) -> None:
+    env_grp = p.add_mutually_exclusive_group()
+    env_grp.add_argument("--env-file", help="Path to a .env file (default: auto-load ./.env if present)")
+    env_grp.add_argument("--no-env", action="store_true", help="Ignore any local .env file")
+
+
 def _add_shared_provisioning_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--ssid", required=True, help="2.4 GHz Wi-Fi SSID (isolated IoT SSID recommended)")
+    p.add_argument(
+        "--ssid",
+        default=None,
+        help="2.4 GHz Wi-Fi SSID (isolated IoT SSID recommended; or set WIZ_WIFI_SSID in .env)",
+    )
     pw_grp = p.add_mutually_exclusive_group()
-    pw_grp.add_argument("--password-env", help="Env var holding the WPA/WPA2 passphrase")
+    pw_grp.add_argument("--password-env", help="Env var holding the WPA/WPA2 passphrase (default: WIZ_WIFI_PW if set)")
     pw_grp.add_argument("--password-file", help="Single-line UTF-8 file holding the WPA/WPA2 passphrase")
     pw_grp.add_argument("--open-network", action="store_true", help="Explicitly allow an open (no-password) SSID")
     p.add_argument("--env", default="pro", help="WiZ cloud environment (1..3 ASCII chars, default: 'pro')")
     p.add_argument("--reg", help="WiZ region (1..3 ASCII letters; auto-detected from backup or LAN bulb)")
-    p.add_argument("--cidr", help="Local IoT subnet CIDR (e.g. 192.0.2.0/24) for cross-VLAN discovery")
+    p.add_argument("--cidr", help="Local IoT subnet CIDR (e.g. 192.0.2.0/24; or set WIZ_CIDR in .env)")
     p.add_argument("--broadcast", help="Optional subnet broadcast IP for same-VLAN discovery")
-    p.add_argument("--verify-seconds", type=int, default=300, help="Stability check seconds (0 to skip)")
+    p.add_argument(
+        "--verify-seconds",
+        type=int,
+        default=None,
+        help="Stability check seconds (0 to skip; default: WIZ_VERIFY_SECONDS or 300)",
+    )
     p.add_argument("--dry-run", action="store_true", help="Validate targets, credentials & preflights only")
     p.add_argument(
         "--ack-open-ap",
         action="store_true",
-        help="Acknowledge that WiZ SoftAP is an open Wi-Fi network using public-cert obfuscation",
+        help="Acknowledge that WiZ SoftAP is an open Wi-Fi network (or set WIZ_ACK_OPEN_AP=1 in .env)",
     )
+    _add_env_args(p)
 
 
 def _add_auto_wifi_args(p: argparse.ArgumentParser, required: bool = False) -> None:
@@ -234,6 +403,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Monitor online 1.39.x bulbs for 150s to identify which ones are already healthy vs dropping",
     )
+    _add_env_args(p_disc)
 
     # 2. backup
     p_bak = sub.add_parser(
@@ -270,6 +440,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bak.add_argument("--wait-wakeup", type=float, default=3900.0, help="Max seconds to wait for explicit targets")
     p_bak.add_argument("--allow-other-fw", action="store_true", help="Allow backing up non-1.39.x firmware")
     p_bak.add_argument("--allow-partial-backup", action="store_true", help="Continue if getUserConfig fails")
+    _add_env_args(p_bak)
 
     # 3. provision (single bulb)
     p_prov = sub.add_parser(
@@ -335,6 +506,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ver.add_argument("--duration", type=int, default=300, help="Verification duration in seconds (default: 300)")
     p_ver.add_argument("--interval", type=int, default=10, help="Poll interval in seconds (default: 10)")
+    _add_env_args(p_ver)
 
     return p
 
@@ -823,6 +995,7 @@ def _prepare_provisioning(
         password_env=args.password_env,
         password_file=args.password_file,
         open_network=args.open_network,
+        env_map=getattr(args, "_effective_env", None),
     )
     for home_id, reg in home_reg_pairs:
         validate_provisioning_inputs(
@@ -1238,6 +1411,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        _apply_env_defaults(args)
         if args.command == "fix":
             return cmd_fix(args)
         if args.command == "discover":

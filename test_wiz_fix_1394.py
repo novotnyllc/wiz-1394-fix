@@ -839,6 +839,19 @@ class TestSoftAPAndBatchWorkflows(unittest.TestCase):
 
 
 class TestVerificationAndCli(unittest.TestCase):
+    def setUp(self) -> None:
+        # Isolate CLI unit tests from any local .env file or shell WIZ_* env vars.
+        p1 = mock.patch.object(cli, "_default_dotenv_paths", return_value=[])
+        p2 = mock.patch.dict(
+            os.environ,
+            {k: v for k, v in os.environ.items() if not k.startswith("WIZ_")},
+            clear=True,
+        )
+        p1.start()
+        p2.start()
+        self.addCleanup(p1.stop)
+        self.addCleanup(p2.stop)
+
     def test_verify_trailing_miss_at_deadline_fails_and_malformed_reply_isolated(self) -> None:
         # OK at t=0, OK at t=10, then MISS at deadline t=20 (plus final retry MISS) -> MUST FAIL
         calls_1 = {"n": 0}
@@ -2019,6 +2032,93 @@ class TestVerificationAndCli(unittest.TestCase):
                     ["backup", "--cidr", "192.0.2.0/24", "--backup-dir", td, "--watch", "120"]
                 )
             self.assertEqual(rc_mid, 1)
+
+    def test_dotenv_loading_security_and_precedence(self) -> None:
+        # 1. Checked-in .env.example parses cleanly once chmod 600
+        example_path = Path(__file__).resolve().parent / ".env.example"
+        self.assertTrue(example_path.is_file())
+        with tempfile.TemporaryDirectory() as td:
+            env_copy = Path(td) / ".env"
+            env_copy.write_bytes(example_path.read_bytes())
+            os.chmod(env_copy, 0o644)
+            if os.name == "posix":
+                with self.assertRaises(ValueError):
+                    cli.load_dotenv_file(env_copy)
+            os.chmod(env_copy, 0o600)
+            parsed = cli.load_dotenv_file(env_copy)
+            self.assertEqual(parsed["WIZ_WIFI_SSID"], "Your-IoT-2.4G")
+            self.assertEqual(parsed["WIZ_CIDR"], "192.0.2.0/24")
+            self.assertEqual(parsed["WIZ_ACK_OPEN_AP"], "1")
+
+            # 2. Quoting rules: single quotes preserve $, \, #; double quotes unescape \" and \\
+            custom_env = Path(td) / "custom.env"
+            custom_env.write_text(
+                "# comment\n"
+                "export WIZ_WIFI_SSID='IoT#2.4G'\n"
+                "WIZ_WIFI_PW='p$ss\\#word 123'\n"
+                'WIZ_RETURN_SSID="Home\\"Net\\\\1"\n'
+                "WIZ_CIDR=192.0.2.0/24\n"
+                "WIZ_ACK_OPEN_AP=true\n"
+                "WIZ_VERIFY_SECONDS=0\n",
+                encoding="utf-8",
+            )
+            os.chmod(custom_env, 0o600)
+            cp = cli.load_dotenv_file(custom_env)
+            self.assertEqual(cp["WIZ_WIFI_SSID"], "IoT#2.4G")
+            self.assertEqual(cp["WIZ_WIFI_PW"], "p$ss\\#word 123")
+            self.assertEqual(cp["WIZ_RETURN_SSID"], 'Home"Net\\1')
+
+            # 3. Symlinks, BOM, NUL bytes, and malformed lines rejected
+            sym = Path(td) / "link.env"
+            sym.symlink_to(custom_env)
+            with self.assertRaises(ValueError):
+                cli.load_dotenv_file(sym)
+
+            bom = Path(td) / "bom.env"
+            bom.write_bytes(b"\xef\xbb\xbfWIZ_CIDR=192.0.2.0/24\n")
+            os.chmod(bom, 0o600)
+            with self.assertRaises(ValueError):
+                cli.load_dotenv_file(bom)
+
+            bad = Path(td) / "bad.env"
+            bad.write_text("NOT_A_PAIR\n", encoding="utf-8")
+            os.chmod(bad, 0o600)
+            with self.assertRaises(ValueError):
+                cli.load_dotenv_file(bad)
+
+            # 4. Zero-flag `fix --dry-run` loads SSID, PW, return-ssid, CIDR, ack, verify-seconds from .env
+            fake_wifi = _FakeWifi([])
+            with (
+                mock.patch.object(cli, "_default_dotenv_paths", return_value=[custom_env]),
+                mock.patch.object(cli, "resolve_home_config", return_value=(TEST_HOME_ID, "eu", 1)) as mock_rhc,
+                mock.patch.object(cli, "check_softap_address_conflict", return_value=None),
+                mock.patch.object(cli, "create_wifi_controller", return_value=fake_wifi) as mock_cwc,
+            ):
+                rc_zero = cli_entry.main(["fix", "--dry-run"])
+            self.assertEqual(rc_zero, 0)
+            self.assertEqual(mock_rhc.call_args.kwargs["cidr"], "192.0.2.0/24")
+            self.assertEqual(mock_cwc.call_args.kwargs["return_ssid"], 'Home"Net\\1')
+
+            # 5. --no-env ignores .env (missing --ssid -> exit 1)
+            with mock.patch.object(cli, "_default_dotenv_paths", return_value=[custom_env]):
+                rc_noenv = cli_entry.main(["fix", "--no-env", "--dry-run"])
+            self.assertEqual(rc_noenv, 1)
+
+            # 6. WIZ_CIDR in .env does NOT break explicit `backup --ip ... --mac ...`
+            with (
+                mock.patch.object(cli, "_default_dotenv_paths", return_value=[custom_env]),
+                mock.patch.object(
+                    cli,
+                    "backup_targets",
+                    return_value={
+                        TEST_MAC_1: udp.BackupOutcome(TEST_MAC_1, TEST_IP_1, Path(td) / "b.json")
+                    },
+                ),
+            ):
+                rc_bak_exp = cli_entry.main(
+                    ["backup", "--ip", TEST_IP_1, "--mac", TEST_MAC_1, "--backup-dir", td]
+                )
+            self.assertEqual(rc_bak_exp, 0)
 
 
 if __name__ == "__main__":
