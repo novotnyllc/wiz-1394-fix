@@ -42,7 +42,7 @@ class MqttResetOutcome:
 
     @property
     def ok(self) -> bool:
-        return self.status in ("reset_confirmed", "reset_sent")
+        return self.status == "reset_confirmed"
 
 
 def encode_varint(n: int) -> bytes:
@@ -210,7 +210,7 @@ def run_mqtt_reset_listener(
 
     def _all_resolved() -> bool:
         with lock:
-            return len(outcomes) >= len(allowlist)
+            return len(outcomes) >= len(allowlist) and not in_progress
 
     def _handle_client(raw: socket.socket, addr: tuple[str, int], ctx: ssl.SSLContext) -> None:
         peer_ip = addr[0]
@@ -274,9 +274,16 @@ def run_mqtt_reset_listener(
                         ).encode("utf-8")
                         tls.sendall(build_mqtt_publish(cmd_topic, reset_payload))
                         reset_sent_at = time.monotonic()
+                        with lock:
+                            outcomes[mac] = MqttResetOutcome(
+                                mac=mac,
+                                status="reset_sent",
+                                ip=peer_ip,
+                                fw_version=fw_version,
+                                error="Reset sent; waiting for JSON-RPC confirmation (check if bulb is pulsing)",
+                            )
                         print(
-                            f"[*] Sent MQTT reset to {format_mac_label(mac)} ({peer_ip}, fw={fw_version or 'unknown'}) "
-                            f"on {cmd_topic}..."
+                            f"[*] Sent MQTT reset to {format_mac_label(mac)} ({peer_ip}, fw={fw_version!r})..."
                         )
 
                 if reset_sent_at is not None and (time.monotonic() - reset_sent_at) >= confirm_wait:
@@ -287,13 +294,9 @@ def run_mqtt_reset_listener(
                 except socket.timeout:
                     continue
                 except OSError:
-                    if reset_sent_at is not None:
-                        reset_confirmed = True
                     break
 
                 if not chunk:
-                    if reset_sent_at is not None:
-                        reset_confirmed = True
                     break
 
                 buf.extend(chunk)
@@ -396,39 +399,56 @@ def run_mqtt_reset_listener(
                                         status="error",
                                         ip=peer_ip,
                                         fw_version=fw_version,
-                                        error=f"Bulb rejected reset RPC: {msg['error']}",
+                                        error=f"Bulb rejected reset RPC: {msg['error']!r}",
                                     )
-                                print(f"[!] {format_mac_label(mac)} rejected reset: {msg['error']}")
+                                print(f"[!] {format_mac_label(mac)} rejected reset: {msg['error']!r}")
                                 return
-                            reset_confirmed = True
-                            break
+                            if "result" in msg:
+                                res_obj = msg["result"]
+                                valid_ok = (res_obj is True) or (
+                                    isinstance(res_obj, dict) and res_obj.get("success") is not False
+                                )
+                                if not valid_ok:
+                                    with lock:
+                                        outcomes[mac] = MqttResetOutcome(
+                                            mac=mac,
+                                            status="error",
+                                            ip=peer_ip,
+                                            fw_version=fw_version,
+                                            error=f"Bulb reported reset failure: {res_obj!r}",
+                                        )
+                                    print(f"[!] {format_mac_label(mac)} reported reset failure: {res_obj!r}")
+                                    return
+                                reset_confirmed = True
+                                with lock:
+                                    outcomes[mac] = MqttResetOutcome(
+                                        mac=mac,
+                                        status="reset_confirmed",
+                                        ip=peer_ip,
+                                        fw_version=fw_version,
+                                    )
+                                break
 
                     elif pkt_type == 12:  # PINGREQ
                         tls.sendall(b"\xd0\x00")
 
                     elif pkt_type == 14:  # DISCONNECT
-                        if reset_sent_at is not None:
-                            reset_confirmed = True
-                        break
+                        return
 
                 if reset_confirmed:
                     break
 
             if mac is not None and reset_sent_at is not None:
-                status = "reset_confirmed" if reset_confirmed else "reset_sent"
-                with lock:
-                    if mac not in outcomes:
-                        outcomes[mac] = MqttResetOutcome(
-                            mac=mac,
-                            status=status,
-                            ip=peer_ip,
-                            fw_version=fw_version,
-                        )
-                note = "confirmed (bulb acknowledged/rebooted)" if reset_confirmed else "sent"
-                print(
-                    f"[+] {format_mac_label(mac)} ({peer_ip}): reset {note} — "
-                    "bulb should pulse in WiZConfig_XXXX pairing mode within ~5s."
-                )
+                if reset_confirmed:
+                    print(
+                        f"[+] {format_mac_label(mac)} ({peer_ip}): reset confirmed (JSON-RPC ack) — "
+                        "bulb should pulse in WiZConfig_XXXX pairing mode within ~5s."
+                    )
+                else:
+                    print(
+                        f"[*] {format_mac_label(mac)} ({peer_ip}): reset sent (disconnected before JSON-RPC ack; "
+                        "verify bulb is pulsing in WiZConfig_XXXX pairing mode)."
+                    )
         except (OSError, ssl.SSLError, WizError):
             pass
         finally:

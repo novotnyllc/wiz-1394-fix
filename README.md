@@ -13,8 +13,10 @@
 **Mitigation & fix:**
 1. **Lights still on `1.38.0`:** Leave them alone and block their WAN access until WiZ ships a firmware fix so they don't auto-update into the bug.
 2. **Lights already on `1.39.x`:** Put the affected bulb(s) into pairing mode and re-pair via **Wi-Fi / SoftAP** (not Bluetooth) to clear the legacy pairing flag (`pairInfo[1] → 0`).
-   - **Recommended (no app deletion needed):** Power-cycle the bulb or wall switch 3–5× into pairing mode, then re-provision with [`wiz_fix_1394.py`](./wiz_fix_1394.py) (or Manual/Wi-Fi pairing in the WiZ app). Keeping the bulb in your WiZ account means its room, name, fade settings, and paired accessories re-sync automatically from WiZ Cloud once it reconnects.
-   - **Single-bulb option on a multi-light switch:** If you want to reset *only* one bulb on a shared switch without flipping the others, deleting just that bulb in the WiZ app / WiZ Pro Dashboard while it is briefly online sends an MQTT `reset` to that bulb alone (you will re-assign its room/accessories in the app afterward).
+   - **Recommended — preserves all WiZ Cloud settings (rooms, names, scenes, fades, WiZclick, remotes):**
+     - **Single-bulb / small switch:** Power-cycle the bulb or switch 3–5× into pairing mode, then re-provision with [`wiz_fix_1394.py`](./wiz_fix_1394.py) (or Manual/Wi-Fi pairing in the WiZ app).
+     - **Shared multi-light wall switch (reset only affected bulb(s) without flipping the switch 3–5×):** Use [`wiz_fix_1394.py mqtt-reset`](#targeted-mqtt-reset-preferred-for-multi-light-switches) with a brief temporary router redirect/DNS override so **only** the allowlisted `1.39.x` bulb(s) enter pairing mode while keeping all WiZ Cloud settings intact.
+   - **Last-resort fallback (wipes cloud settings):** Deleting a single bulb in the WiZ app / WiZ Pro Dashboard while it is briefly online sends a cloud MQTT `reset` to that bulb alone, but removes its room, name, scenes, fades, WiZclick, and remote bindings in WiZ Cloud (you must recreate/re-assign them afterward).
 
 ---
 
@@ -81,10 +83,10 @@ In `sub_420E0A16`, restrict the `else` branch to actual disconnect / lost-IP eve
 Two firmware behaviors govern recovery:
 1. **Wi-Fi / SoftAP re-provisioning clears `pairInfo[1]`:** When SoftAP `/complete` (or Manual Wi-Fi pairing in the WiZ app) commits credentials, `sub_420D1D8A()` calls `sub_420C1262()`, erasing internal NVS so `pairInfo` resets to `[0, 0]`.
 2. **Getting a bulb into pairing mode (no app deletion required):** Read-only getters (`getSystemConfig`, `getUserConfig`, `getAcc`, `getModelConfig`) work over LAN UDP `38899`, whereas in the `1.39.4` RPC dispatch table (`0x3c1a1e50`) the mutation RPCs `reset` (`flags = 0x404`), `setUserConfig` (`0x004`), `setSystemConfig` (`0x004`), and `setAcc` (`0x004`) require **MQTT (`bit 0x04`)** and return `-32600 Invalid Request` over LAN UDP.
-   - **Recommended (keeps rooms/settings in WiZ Cloud):** Power-cycle the bulb or switch 3–5× until the bulb(s) pulse in pairing mode. Do **not** delete them from the WiZ app — once re-provisioned with their backed-up `homeId`, WiZ Cloud automatically re-syncs rooms, names, fades, and accessories. For a multi-light wall switch, `wiz_fix_1394.py fix` can re-provision every `1.39.x` bulb on that switch in one hands-free pass.
-   - **Single-bulb reset on a shared multi-light switch (without flipping the switch 3–5×):**
-     - **Via the WiZ app:** Delete just that one bulb in the WiZ app / WiZ Pro Dashboard while it is briefly online to trigger a cloud MQTT `reset` to that bulb alone (re-assign its room/accessories afterward).
-     - **Via `wiz_fix_1394.py mqtt-reset` (keeps rooms/fades in WiZ Cloud):** Temporarily redirect the bulb's outbound MQTT TLS traffic (`<rgn>.mqtt.wiz.world`, TCP port `8883`) to the computer running `mqtt-reset` (see [Targeted MQTT Reset](#targeted-mqtt-reset-multi-light-switches) below).
+   - **Preferred (preserves rooms, names, scenes, fades, WiZclick & remotes in WiZ Cloud):**
+     - **Dedicated bulb/switch:** Power-cycle 3–5× until the bulb(s) pulse in pairing mode, then run `wiz_fix_1394.py fix`.
+     - **Shared multi-light switch:** Use [`wiz_fix_1394.py mqtt-reset`](#targeted-mqtt-reset-preferred-for-multi-light-switches) with a temporary router port-redirect or DNS override to reset **only** the allowlisted `1.39.x` MAC(s) into pairing mode without touching other lights on the switch and without deleting them from the WiZ app.
+   - **Last-resort fallback (wipes cloud settings):** Deleting a single bulb in the WiZ app / WiZ Pro Dashboard while it is briefly online triggers a cloud MQTT `reset` to that bulb alone, but removes its room, name, scenes, fades, WiZclick, and remote bindings.
 
 Once one or more bulbs are in pairing mode (`WiZConfig_XXXX`), you can either re-add them via Manual / Wi-Fi pairing in the WiZ app, or re-provision them locally with [`wiz_fix_1394.py`](./wiz_fix_1394.py) — zero DNS changes, zero MITM, and zero firewall tricks for SoftAP provisioning itself (the bulb's factory MAC and baked-in MQTT credentials survive reset, and passing your `homeId`/`env`/`rgn` reconnects it cleanly to WiZ Cloud).
 
@@ -149,9 +151,9 @@ python3 wiz_fix_1394.py verify --backup-dir ./backups --duration 300
 
 *(Single-bulb `provision --backup ... --mac ...` and explicit `backup --ip ... --mac ...` / `--target IP:MAC` also remain supported. On macOS, `--return-ssid` is required when macOS redacts the active SSID; on Linux, the active NetworkManager connection UUID is captured automatically.)*
 
-#### Targeted MQTT Reset (Multi-Light Switches)
+#### Targeted MQTT Reset (Preferred for Multi-Light Switches)
 
-If an affected `1.39.x` bulb shares a wall switch with many healthy lights and you want to put **only** that bulb into `WiZConfig_XXXX` pairing mode without flipping the switch 3–5× or deleting it from the WiZ app:
+When an affected `1.39.x` bulb shares a wall switch with many healthy lights, **`mqtt-reset`** is the preferred way to put **only** that bulb into `WiZConfig_XXXX` pairing mode — avoiding both a 3–5× switch flip across the whole circuit and deleting the bulb from the WiZ app (so its room, name, scenes, fades, WiZclick, and remote bindings re-sync automatically from WiZ Cloud once re-provisioned):
 
 1. **Start the allowlisted local MQTT reset listener** (generates an ephemeral self-signed TLS cert, listens on TCP `8883`, ignores all non-target MACs, verifies `1.39.x` firmware from `syncInit`, and never logs or saves device MQTT passwords):
    ```sh
@@ -160,7 +162,8 @@ If an affected `1.39.x` bulb shares a wall switch with many healthy lights and y
 2. **Temporarily redirect outbound MQTT (`TCP 8883`) on your router or local DNS** to the computer running `mqtt-reset` (using either generic approach):
    - **Per-IP port redirect / DNAT (recommended — zero impact on other bulbs):** On your router/firewall, redirect outbound `TCP 8883` sourced from **only the target bulb's IP** to `<your-computer-IP>:8883` (ensure your host firewall allows inbound `TCP 8883` from the IoT subnet).
    - **Temporary local DNS override (simplest):** On your local DNS resolver, temporarily point `<rgn>.mqtt.wiz.world` (e.g. `eu.mqtt.wiz.world` or `us.mqtt.wiz.world`, matching your bulbs' `rgn`) to `<your-computer-IP>`. Any other bulbs that happen to connect are safely ignored because `mqtt-reset` only resets allowlisted `--mac` targets.
-3. **Wait for the target bulb to connect** (automatically at its next wake, or immediately after a single off/on power cycle). Once `mqtt-reset` confirms the reset, **remove the temporary router/DNS rule immediately** and run `python3 wiz_fix_1394.py fix --mac 444f8e000001`.
+3. **Wait for the target bulb to connect** (automatically at its next wake, or immediately after a single off/on power cycle).
+4. **Always remove the temporary router/DNS rule as soon as `mqtt-reset` exits** (whether it confirmed, timed out, skipped, or you pressed Ctrl-C), then run `python3 wiz_fix_1394.py fix --mac 444f8e000001` (or `batch --backups ...` / `fix --backup-dir ...` for multiple allowlisted targets).
 
 ### Security & Privacy Notes
 - **SoftAP obfuscation vs. confidentiality:** WiZ's `WiZConfig_XXXX` SoftAP is an open Wi-Fi network and its `/pairing` AES key is derived from a public intermediate certificate (`Let's Encrypt Authority X3`, issued by `DST Root CA X3`) with the offsets and IV sent in plaintext. Anyone within 2.4 GHz radio range sniffing SoftAP traffic — or operating a rogue `WiZConfig_XXXX` AP — can recover the submitted Wi-Fi passphrase. Use an isolated IoT SSID with replaceable credentials whenever possible, and prefer `--backup-dir` (strict MAC allowlist) over `--any-pairing` in dense multi-unit buildings.

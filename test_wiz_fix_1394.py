@@ -2124,6 +2124,51 @@ class TestVerificationAndCli(unittest.TestCase):
                 )
             self.assertEqual(rc_bak_exp, 0)
 
+            # 7. WIZ_RETURN_SSID in .env does NOT break --manual-wifi or manual provision
+            with (
+                mock.patch.object(cli, "_default_dotenv_paths", return_value=[custom_env]),
+                mock.patch.object(cli, "check_softap_address_conflict", return_value=None),
+                mock.patch.object(
+                    cli,
+                    "get_system_config",
+                    return_value={
+                        "mac": TEST_MAC_1,
+                        "fwVersion": "1.39.4",
+                        "homeId": TEST_HOME_ID,
+                        "rgn": "eu",
+                    },
+                ),
+            ):
+                rc_man = cli_entry.main(["fix", "--ip", TEST_IP_1, "--manual-wifi", "--dry-run"])
+            self.assertEqual(rc_man, 0)
+
+            # 8. Empty selectors in backup / verify NEVER widen to WIZ_CIDR
+            with (
+                mock.patch.object(cli, "_default_dotenv_paths", return_value=[custom_env]),
+                mock.patch.object(cli, "watch_and_backup_subnet") as mock_watch,
+                mock.patch.object(cli, "scan_lan_bulbs") as mock_scan,
+            ):
+                self.assertEqual(cli_entry.main(["backup", "--ip", "", "--mac", ""]), 1)
+                self.assertEqual(cli_entry.main(["verify", "--backup-dir", ""]), 1)
+                mock_watch.assert_not_called()
+                mock_scan.assert_not_called()
+
+            # 9. Empty --password-env "" / --password-file "" rejected instead of falling back to WIZ_WIFI_PW
+            with self.assertRaises(ValueError):
+                cli.read_wifi_password("TestIoT", password_env="", env_map={"WIZ_WIFI_PW": "SecretPass123"})
+            with self.assertRaises(ValueError):
+                cli.read_wifi_password("TestIoT", password_file="", env_map={"WIZ_WIFI_PW": "SecretPass123"})
+
+            # 10. Custom --password-env var in 0644 .env is rejected on POSIX
+            custom_pw_env = Path(td) / "custom_pw.env"
+            custom_pw_env.write_text("WIZ_WIFI_SSID='TestIoT'\nMY_CUSTOM_PW='SecretPass123'\n", encoding="utf-8")
+            os.chmod(custom_pw_env, 0o644)
+            if os.name == "posix":
+                with mock.patch.object(cli, "_default_dotenv_paths", return_value=[custom_pw_env]):
+                    self.assertEqual(
+                        cli_entry.main(["fix", "--password-env", "MY_CUSTOM_PW", "--dry-run"]), 1
+                    )
+
     def test_mqtt_reset_allowlist_fw_gate_and_confirm(self) -> None:
         # CLI rejects missing or empty --mac
         self.assertEqual(cli_entry.main(["mqtt-reset"]), 1)
@@ -2232,9 +2277,164 @@ class TestVerificationAndCli(unittest.TestCase):
         srv_t.join(timeout=5.0)
         self.assertFalse(srv_t.is_alive())
         self.assertEqual(result_box[TEST_MAC_1].status, "reset_confirmed")
+        self.assertTrue(result_box[TEST_MAC_1].ok)
         self.assertEqual(result_box[TEST_MAC_1].fw_version, "1.39.4")
         self.assertEqual(result_box[TEST_MAC_2].status, "skipped_fw")
+        self.assertFalse(result_box[TEST_MAC_2].ok)
         self.assertNotIn(TEST_MAC_3, result_box)
+
+        # 4. EOF after reset stays reset_sent (ok=False, never falsely confirmed) & DISCONNECT before reset sends nothing
+        probe_s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe_s2.bind(("127.0.0.1", 0))
+        port2 = probe_s2.getsockname()[1]
+        probe_s2.close()
+
+        result_box2: dict[str, mqtt_reset.MqttResetOutcome] = {}
+
+        def _run_srv2() -> None:
+            result_box2.update(
+                mqtt_reset.run_mqtt_reset_listener(
+                    [TEST_MAC_1, TEST_MAC_2],
+                    listen_host="127.0.0.1",
+                    listen_port=port2,
+                    timeout=3.0,
+                    sync_init_wait=1.0,
+                    confirm_wait=1.0,
+                )
+            )
+
+        srv_t2 = threading.Thread(target=_run_srv2, daemon=True)
+        srv_t2.start()
+
+        def _dial2() -> ssl.SSLSocket:
+            for _ in range(50):
+                try:
+                    raw = socket.create_connection(("127.0.0.1", port2), timeout=2.0)
+                    return client_ctx.wrap_socket(raw, server_hostname="eu.mqtt.wiz.world")
+                except OSError:
+                    time.sleep(0.05)
+            raise AssertionError("MQTT reset listener 2 did not start in time")
+
+        # TEST_MAC_1 sends syncInit + immediately closes on receiving reset (no JSON-RPC ack) -> reset_sent (ok=False)
+        with _dial2() as s1:
+            s1.sendall(_build_connect(TEST_MAC_1))
+            self.assertEqual(s1.recv(4), b"\x20\x02\x00\x00")
+            s1.sendall(_build_subscribe(1, f"OP/pro/{TEST_HOME_ID}/devices/{TEST_MAC_1}"))
+            self.assertEqual(s1.recv(5), b"\x90\x03\x00\x01\x00")
+            s1.sendall(
+                mqtt_reset.build_mqtt_publish(
+                    f"DEV/pro/{TEST_MAC_1}",
+                    json.dumps({"method": "syncInit", "params": {"fwVersion": "1.39.4"}}).encode(),
+                )
+            )
+            s1.settimeout(3.0)
+            pkt = s1.recv(4096)
+            self.assertEqual(pkt[0], 0x30)  # received reset, close without JSON-RPC ack
+
+        # TEST_MAC_2 sends SUBSCRIBE + syncInit + DISCONNECT in one chunk -> must NOT send reset
+        with _dial2() as s2:
+            s2.sendall(_build_connect(TEST_MAC_2))
+            self.assertEqual(s2.recv(4), b"\x20\x02\x00\x00")
+            bundled = (
+                _build_subscribe(2, f"OP/pro/{TEST_HOME_ID}/devices/{TEST_MAC_2}")
+                + mqtt_reset.build_mqtt_publish(
+                    f"DEV/pro/{TEST_MAC_2}",
+                    json.dumps({"method": "syncInit", "params": {"fwVersion": "1.39.4"}}).encode(),
+                )
+                + b"\xe0\x00"  # DISCONNECT
+            )
+            s2.sendall(bundled)
+            s2.settimeout(1.0)
+            try:
+                _ = s2.recv(4096)
+            except OSError:
+                pass
+
+        srv_t2.join(timeout=6.0)
+        self.assertFalse(srv_t2.is_alive())
+        self.assertEqual(result_box2[TEST_MAC_1].status, "reset_sent")
+        self.assertFalse(result_box2[TEST_MAC_1].ok)
+        self.assertEqual(result_box2[TEST_MAC_2].status, "timeout")
+
+        # 5. Delayed JSON-RPC ack (1.2s) still confirms (not cut short by _all_resolved),
+        #    and `result: false` / `result: null` is marked error (never reset_confirmed)
+        probe_s3 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe_s3.bind(("127.0.0.1", 0))
+        port3 = probe_s3.getsockname()[1]
+        probe_s3.close()
+        result_box3: dict[str, mqtt_reset.MqttResetOutcome] = {}
+
+        def _run_srv3() -> None:
+            result_box3.update(
+                mqtt_reset.run_mqtt_reset_listener(
+                    [TEST_MAC_1, TEST_MAC_2],
+                    listen_host="127.0.0.1",
+                    listen_port=port3,
+                    timeout=10.0,
+                    sync_init_wait=2.0,
+                    confirm_wait=3.0,
+                )
+            )
+
+        srv_t3 = threading.Thread(target=_run_srv3, daemon=True)
+        srv_t3.start()
+
+        def _dial3() -> ssl.SSLSocket:
+            for _ in range(50):
+                try:
+                    raw = socket.create_connection(("127.0.0.1", port3), timeout=2.0)
+                    return client_ctx.wrap_socket(raw, server_hostname="eu.mqtt.wiz.world")
+                except OSError:
+                    time.sleep(0.05)
+            raise AssertionError("MQTT reset listener 3 did not start in time")
+
+        with _dial3() as s2:
+            s2.sendall(_build_connect(TEST_MAC_2))
+            self.assertEqual(s2.recv(4), b"\x20\x02\x00\x00")
+            s2.sendall(_build_subscribe(1, f"OP/pro/{TEST_HOME_ID}/devices/{TEST_MAC_2}"))
+            self.assertEqual(s2.recv(5), b"\x90\x03\x00\x01\x00")
+            s2.sendall(
+                mqtt_reset.build_mqtt_publish(
+                    f"DEV/pro/{TEST_MAC_2}",
+                    json.dumps({"method": "syncInit", "params": {"fwVersion": "1.39.4"}}).encode(),
+                )
+            )
+            s2.settimeout(3.0)
+            self.assertEqual(s2.recv(4096)[0], 0x30)
+            s2.sendall(
+                mqtt_reset.build_mqtt_publish(
+                    f"DEV/pro/{TEST_MAC_2}",
+                    json.dumps({"method": "reset", "id": 1, "result": False}).encode(),
+                )
+            )
+
+        with _dial3() as s1:
+            s1.sendall(_build_connect(TEST_MAC_1))
+            self.assertEqual(s1.recv(4), b"\x20\x02\x00\x00")
+            s1.sendall(_build_subscribe(2, f"OP/pro/{TEST_HOME_ID}/devices/{TEST_MAC_1}"))
+            self.assertEqual(s1.recv(5), b"\x90\x03\x00\x02\x00")
+            s1.sendall(
+                mqtt_reset.build_mqtt_publish(
+                    f"DEV/pro/{TEST_MAC_1}",
+                    json.dumps({"method": "syncInit", "params": {"fwVersion": "1.39.4"}}).encode(),
+                )
+            )
+            s1.settimeout(3.0)
+            self.assertEqual(s1.recv(4096)[0], 0x30)
+            time.sleep(1.2)  # exceeds 0.5s accept poll; listener must wait out confirm_wait
+            s1.sendall(
+                mqtt_reset.build_mqtt_publish(
+                    f"DEV/pro/{TEST_MAC_1}",
+                    json.dumps({"method": "reset", "id": 1, "result": {"success": True}}).encode(),
+                )
+            )
+
+        srv_t3.join(timeout=6.0)
+        self.assertFalse(srv_t3.is_alive())
+        self.assertEqual(result_box3[TEST_MAC_1].status, "reset_confirmed")
+        self.assertTrue(result_box3[TEST_MAC_1].ok)
+        self.assertEqual(result_box3[TEST_MAC_2].status, "error")
+        self.assertFalse(result_box3[TEST_MAC_2].ok)
 
 
 if __name__ == "__main__":

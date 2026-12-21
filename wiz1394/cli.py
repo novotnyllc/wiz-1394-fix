@@ -103,7 +103,11 @@ def _parse_dotenv_value(raw_val: str, line_no: int) -> str:
     return val
 
 
-def load_dotenv_file(path: Path) -> dict[str, str]:
+def load_dotenv_file(
+    path: Path,
+    *,
+    secret_keys: tuple[str, ...] = ("WIZ_WIFI_PW",),
+) -> dict[str, str]:
     """Safely parse a local .env file without shell evaluation or symlink following."""
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"Env file must be a regular file (not a symlink): {path}")
@@ -131,17 +135,24 @@ def load_dotenv_file(path: Path) -> dict[str, str]:
             raise ValueError(f".env line {line_no}: invalid variable name {key!r}")
         parsed[key] = _parse_dotenv_value(raw_val, line_no)
 
-    if os.name == "posix" and parsed.get("WIZ_WIFI_PW"):
-        mode = stat.S_IMODE(st.st_mode)
-        if mode & 0o077:
-            raise ValueError(
-                f"Refusing {path} containing WIZ_WIFI_PW with overly permissive permissions "
-                f"(mode {mode:04o}); run: chmod 600 {shlex.quote(str(path))}"
-            )
+    if os.name == "posix":
+        present_secrets = [k for k in secret_keys if k and parsed.get(k)]
+        if present_secrets:
+            mode = stat.S_IMODE(st.st_mode)
+            if mode & 0o077:
+                raise ValueError(
+                    f"Refusing {path} containing {', '.join(present_secrets)} with overly permissive permissions "
+                    f"(mode {mode:04o}); run: chmod 600 {shlex.quote(str(path))}"
+                )
     return parsed
 
 
 def _apply_env_defaults(args: argparse.Namespace) -> None:
+    secret_keys = ["WIZ_WIFI_PW"]
+    pw_env_arg = getattr(args, "password_env", None)
+    if isinstance(pw_env_arg, str) and pw_env_arg.strip():
+        secret_keys.append(pw_env_arg.strip())
+
     dotenv_vals: dict[str, str] = {}
     if not getattr(args, "no_env", False):
         explicit_env = getattr(args, "env_file", None)
@@ -151,11 +162,11 @@ def _apply_env_defaults(args: argparse.Namespace) -> None:
             env_path = Path(explicit_env.strip())
             if not env_path.exists() and not env_path.is_symlink():
                 raise ValueError(f"Env file not found: {env_path}")
-            dotenv_vals = load_dotenv_file(env_path)
+            dotenv_vals = load_dotenv_file(env_path, secret_keys=tuple(secret_keys))
         else:
             for candidate in _default_dotenv_paths():
                 if candidate.exists() or candidate.is_symlink():
-                    dotenv_vals = load_dotenv_file(candidate)
+                    dotenv_vals = load_dotenv_file(candidate, secret_keys=tuple(secret_keys))
                     break
 
     effective_env: dict[str, str] = {**dotenv_vals, **os.environ}
@@ -166,10 +177,16 @@ def _apply_env_defaults(args: argparse.Namespace) -> None:
             args.ssid = effective_env.get("WIZ_WIFI_SSID")
         if not args.ssid:
             raise ValueError("--ssid is required (or set WIZ_WIFI_SSID in .env / environment)")
-        if args.return_ssid is None and effective_env.get("WIZ_RETURN_SSID"):
-            args.return_ssid = effective_env["WIZ_RETURN_SSID"]
-        if args.wifi_interface is None and effective_env.get("WIZ_WIFI_INTERFACE"):
-            args.wifi_interface = effective_env["WIZ_WIFI_INTERFACE"]
+        uses_auto_wifi = (
+            args.command == "batch"
+            or (args.command == "fix" and not args.manual_wifi)
+            or (args.command == "provision" and args.auto_wifi)
+        )
+        if uses_auto_wifi:
+            if args.return_ssid is None and effective_env.get("WIZ_RETURN_SSID"):
+                args.return_ssid = effective_env["WIZ_RETURN_SSID"]
+            if args.wifi_interface is None and effective_env.get("WIZ_WIFI_INTERFACE"):
+                args.wifi_interface = effective_env["WIZ_WIFI_INTERFACE"]
         if not args.ack_open_ap and effective_env.get("WIZ_ACK_OPEN_AP", "").strip().lower() in (
             "1",
             "true",
@@ -191,12 +208,19 @@ def _apply_env_defaults(args: argparse.Namespace) -> None:
         if args.cidr is None and args.broadcast is None and effective_env.get("WIZ_CIDR"):
             args.cidr = effective_env["WIZ_CIDR"]
     elif args.command == "backup":
-        has_explicit = bool(args.auto or args.ip or args.mac or args.target)
+        has_explicit = bool(
+            args.auto or args.ip is not None or args.mac is not None or args.target
+        )
         if args.cidr is None and args.broadcast is None and not has_explicit and effective_env.get("WIZ_CIDR"):
             args.cidr = effective_env["WIZ_CIDR"]
     elif args.command == "verify":
         has_explicit = bool(
-            args.ip or args.mac or args.target or args.backup or args.backups or args.backup_dir
+            args.ip is not None
+            or args.mac is not None
+            or args.target
+            or args.backup is not None
+            or args.backups is not None
+            or args.backup_dir is not None
         )
         if args.cidr is None and not has_explicit and effective_env.get("WIZ_CIDR"):
             args.cidr = effective_env["WIZ_CIDR"]
@@ -211,17 +235,21 @@ def read_wifi_password(
 ) -> str:
     env_source = os.environ if env_map is None else env_map
     if open_network:
-        if password_env or password_file:
+        if password_env is not None or password_file is not None:
             raise ValueError("--open-network cannot be combined with --password-env or --password-file")
         return ""
-    if password_env and password_file:
+    if password_env is not None and password_file is not None:
         raise ValueError("Specify at most one of --password-env or --password-file")
-    if password_env:
+    if password_env is not None:
+        if not password_env.strip():
+            raise ValueError("--password-env must not be empty")
         val = env_source.get(password_env)
         if val is None:
             raise ValueError(f"Environment variable {password_env!r} is not set")
         return val
-    if password_file:
+    if password_file is not None:
+        if not password_file.strip():
+            raise ValueError("--password-file must not be empty")
         p = Path(password_file)
         if p.is_symlink() or not p.is_file():
             raise ValueError(f"Password file must be a regular file: {password_file}")
@@ -878,10 +906,10 @@ def cmd_backup(args: argparse.Namespace) -> int:
 
     auto_mode = bool(args.auto or args.cidr or args.broadcast)
     explicit_targets: list[tuple[str, str]] = []
-    if args.ip or args.mac:
-        if not (args.ip and args.mac):
-            raise ValueError("Specify both --ip and --mac together (or use --auto / --cidr / --target)")
-        explicit_targets.append((validate_unicast_ipv4(args.ip), normalize_mac(args.mac)))
+    if args.ip is not None or args.mac is not None:
+        if args.ip is None or args.mac is None or not args.ip.strip() or not args.mac.strip():
+            raise ValueError("Specify both non-empty --ip and --mac together (or use --auto / --cidr / --target)")
+        explicit_targets.append((validate_unicast_ipv4(args.ip.strip()), normalize_mac(args.mac.strip())))
     for spec in args.target:
         explicit_targets.append(parse_target_spec(spec))
 
@@ -1360,15 +1388,19 @@ def cmd_batch(args: argparse.Namespace) -> int:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
+    if args.backup is not None and not args.backup.strip():
+        raise ValueError("--backup must not be empty")
+    if args.backup_dir is not None and not args.backup_dir.strip():
+        raise ValueError("--backup-dir must not be empty")
     if args.backup and (args.target or args.backups or args.backup_dir or args.cidr or not (args.ip and args.mac)):
         raise ValueError("--backup may only be used with a single --ip/--mac target")
 
     verify_list: list[VerifyTarget] = []
-    if args.ip or args.mac:
-        if not (args.ip and args.mac):
-            raise ValueError("Specify both --ip and --mac together")
-        target_ip = validate_unicast_ipv4(args.ip)
-        expected_mac = normalize_mac(args.mac)
+    if args.ip is not None or args.mac is not None:
+        if args.ip is None or args.mac is None or not args.ip.strip() or not args.mac.strip():
+            raise ValueError("Specify both non-empty --ip and --mac together")
+        target_ip = validate_unicast_ipv4(args.ip.strip())
+        expected_mac = normalize_mac(args.mac.strip())
         expected_home_id: int | None = None
         expected_reg: str | None = None
         if args.backup:
@@ -1465,33 +1497,42 @@ def cmd_mqtt_reset(args: argparse.Namespace) -> int:
 
     cert_p = Path(args.cert) if args.cert else None
     key_p = Path(args.key) if args.key else None
-    outcomes = run_mqtt_reset_listener(
-        target_macs,
-        listen_host=args.listen_host,
-        listen_port=args.listen_port,
-        timeout=args.timeout,
-        allow_other_fw=args.allow_other_fw,
-        cert_path=cert_p,
-        key_path=key_p,
-    )
+    outcomes: dict[str, object] = {}
+    try:
+        outcomes = run_mqtt_reset_listener(
+            target_macs,
+            listen_host=args.listen_host,
+            listen_port=args.listen_port,
+            timeout=args.timeout,
+            allow_other_fw=args.allow_other_fw,
+            cert_path=cert_p,
+            key_path=key_p,
+        )
+    finally:
+        print(
+            "\n[!] IMPORTANT: Remove your temporary router port-redirect / DNS override now\n"
+            "    so your bulbs reconnect cleanly to WiZ Cloud."
+        )
 
     print("\n=== MQTT Reset Summary ===")
     for mac, out in outcomes.items():
-        detail = f" ({out.error})" if out.error else (f" (fw={out.fw_version})" if out.fw_version else "")
+        detail = f" ({out.error})" if out.error else (f" (fw={out.fw_version!r})" if out.fw_version else "")
         print(f"  {format_mac_label(mac)}: {out.status}{detail}")
 
-    reset_ok = [m for m, o in outcomes.items() if o.ok]
-    if reset_ok:
-        print(
-            "\n[!] IMPORTANT: Remove your temporary router port-redirect / DNS override now so\n"
-            "    bulbs reconnect to real WiZ Cloud after provisioning."
-        )
-        if len(reset_ok) == 1:
-            print(f"Next step: python3 wiz_fix_1394.py fix --mac {reset_ok[0]}")
+    sent_or_ok = [m for m, o in outcomes.items() if o.status in ("reset_confirmed", "reset_sent")]
+    if sent_or_ok:
+        if len(sent_or_ok) == 1:
+            print(
+                "\nNext step (strict single-bulb target): "
+                "python3 wiz_fix_1394.py fix --mac <YOUR_TARGET_MAC>"
+            )
         else:
-            print("Next step: python3 wiz_fix_1394.py fix")
+            print(
+                "\nNext step (preserve strict allowlist): run 'fix --mac <TARGET_MAC>' per bulb, "
+                "or pass '--backup-dir <DIR>' / '--backups <FILES...>' to 'batch'."
+            )
 
-    return 0 if all(o.ok for o in outcomes.values()) else 1
+    return 0 if (outcomes and all(o.ok for o in outcomes.values())) else 1
 
 
 def main(argv: list[str] | None = None) -> int:
