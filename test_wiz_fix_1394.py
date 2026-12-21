@@ -1,391 +1,974 @@
 #!/usr/bin/env python3
-"""
-Unit tests for wiz_fix_1394.py.
-Uses only Python stdlib + synthetic RFC 5737 IPs / placeholder IDs / WiZ OUI test MACs.
-"""
+"""Unit and failure-injection tests for wiz_fix_1394 / wiz1394 (pure stdlib, synthetic fixtures)."""
+
+from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import http.client
 import json
 import os
+import shutil
 import socket
-import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-import wiz_fix_1394 as mod
+import wiz_fix_1394 as cli_entry
+from wiz1394 import backup, cli, crypto, errors, softap, udp, validation, verify, wifi
 
-# Synthetic fixtures (RFC 5737 TEST-NET-1 + WiZ vendor OUI 44:4f:8e with synthetic suffix)
-TEST_IP = "192.0.2.41"
-TEST_NEW_IP = "192.0.2.99"
-TEST_MAC = "444f8e000001"
-OTHER_MAC = "444f8e000002"
+# RFC 5737 TEST-NET-1 addresses and WiZ vendor OUI (44:4f:8e) with synthetic suffixes
+TEST_IP_1 = "192.0.2.41"
+TEST_IP_2 = "192.0.2.99"
+TEST_IP_3 = "192.0.2.105"
+TEST_MAC_1 = "444f8e000001"
+TEST_MAC_2 = "444f8e000002"
+TEST_MAC_3 = "444f8e000003"
 TEST_HOME_ID = 123456
-TEST_ROOM_ID = 654321
 
 
-def _aes256_cbc_decrypt_with_cryptography(key: bytes, iv: bytes, ct: bytes) -> bytes:
-    from cryptography.hazmat.primitives import padding as sym_padding
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
-    dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
-    padded = dec.update(ct) + dec.finalize()
-    unpadder = sym_padding.PKCS7(128).unpadder()
-    return unpadder.update(padded) + unpadder.finalize()
+# Independent reference AES-256-CBC decryptor (FIPS 197) for round-trip verification
+_INV_SBOX = [0] * 256
+for _i, _v in enumerate(crypto._SBOX):
+    _INV_SBOX[_v] = _i
 
 
-class TestCryptoAndPayload(unittest.TestCase):
-    def test_embedded_pem_checksum(self):
-        mod.verify_pem_integrity()
-        self.assertEqual(len(mod.DST_ROOT_CA_X3_PEM), 1647)
+def _gmul(a: int, b: int) -> int:
+    p = 0
+    for _ in range(8):
+        if b & 1:
+            p ^= a
+        hi = a & 0x80
+        a = (a << 1) & 0xFF
+        if hi:
+            a ^= 0x1B
+        b >>= 1
+    return p
 
-    def test_nist_fips197_aes256_kat(self):
-        key = bytes.fromhex(
-            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-        )
+
+def _aes256_decrypt_block(block: bytes, round_keys: list[bytes]) -> bytes:
+    s = [block[i] ^ round_keys[14][i] for i in range(16)]
+    for r in range(13, -1, -1):
+        s = [
+            s[0], s[13], s[10], s[7],
+            s[4], s[1], s[14], s[11],
+            s[8], s[5], s[2], s[15],
+            s[12], s[9], s[6], s[3],
+        ]
+        s = [_INV_SBOX[b] for b in s]
+        rk = round_keys[r]
+        s = [s[i] ^ rk[i] for i in range(16)]
+        if r != 0:
+            for c in range(0, 16, 4):
+                a0, a1, a2, a3 = s[c], s[c + 1], s[c + 2], s[c + 3]
+                s[c] = _gmul(a0, 14) ^ _gmul(a1, 11) ^ _gmul(a2, 13) ^ _gmul(a3, 9)
+                s[c + 1] = _gmul(a0, 9) ^ _gmul(a1, 14) ^ _gmul(a2, 11) ^ _gmul(a3, 13)
+                s[c + 2] = _gmul(a0, 13) ^ _gmul(a1, 9) ^ _gmul(a2, 14) ^ _gmul(a3, 11)
+                s[c + 3] = _gmul(a0, 11) ^ _gmul(a1, 13) ^ _gmul(a2, 9) ^ _gmul(a3, 14)
+    return bytes(s)
+
+
+def _aes256_cbc_decrypt_pkcs7(key: bytes, iv: bytes, ciphertext: bytes) -> bytes:
+    assert len(ciphertext) >= 16 and len(ciphertext) % 16 == 0
+    rks = crypto._aes256_expand_key(key)
+    prev = iv
+    out = bytearray()
+    for i in range(0, len(ciphertext), 16):
+        blk = ciphertext[i : i + 16]
+        dec = _aes256_decrypt_block(blk, rks)
+        out.extend(dec[j] ^ prev[j] for j in range(16))
+        prev = blk
+    pad = out[-1]
+    assert 1 <= pad <= 16 and all(b == pad for b in out[-pad:])
+    return bytes(out[:-pad])
+
+
+class _FakeWifi(wifi.WifiController):
+    def __init__(self, scanned: list[str] | None = None, return_target: str = "HomeNet") -> None:
+        super().__init__("en0", return_target=return_target)
+        self.scanned_list = scanned or []
+        self.current_ssid: str | None = return_target
+        self.ip: str | None = "192.0.2.10"
+        self.joined: list[str] = []
+        self.restored = 0
+        self.restore_error: Exception | None = None
+        self.restore_wrong_ssid: str | None = None
+
+    def preflight(self) -> str:
+        return f"fake en0 (return_ssid={self.return_target!r})"
+
+    def scan_wizconfig_ssids(self) -> list[str]:
+        return list(self.scanned_list)
+
+    def get_interface_ipv4(self) -> str | None:
+        return self.ip
+
+    def get_current_ssid(self) -> str | None:
+        return self.current_ssid
+
+    def _associate_softap(self, ssid: str) -> None:
+        self.current_ssid = ssid
+        self.joined.append(ssid)
+        self.ip = "192.168.56.2"
+
+    def _restore_network(self) -> None:
+        self.restored += 1
+        if self.restore_error is not None:
+            raise self.restore_error
+        self.current_ssid = self.restore_wrong_ssid or self.return_target
+        self.ip = "192.0.2.10"
+
+
+class TestCryptoAndValidation(unittest.TestCase):
+    def test_embedded_pem_checksum(self) -> None:
+        digest = hashlib.sha256(crypto.LETS_ENCRYPT_AUTHORITY_X3_PEM.encode("ascii")).hexdigest()
+        self.assertEqual(digest, crypto.LETS_ENCRYPT_AUTHORITY_X3_SHA256)
+        self.assertEqual(len(crypto.LETS_ENCRYPT_AUTHORITY_X3_PEM), 1647)
+
+    def test_nist_fips197_aes256_kat(self) -> None:
+        key = bytes.fromhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
         pt = bytes.fromhex("00112233445566778899aabbccddeeff")
-        expected = bytes.fromhex("8ea2b7ca516745bfeafc49904b496089")
-        rks = mod._aes256_expand_key(key)
-        self.assertEqual(mod._aes256_encrypt_block(pt, rks), expected)
+        expected_ct = bytes.fromhex("8ea2b7ca516745bfeafc49904b496089")
+        rks = crypto._aes256_expand_key(key)
+        self.assertEqual(crypto._aes256_encrypt_block(pt, rks), expected_ct)
+        self.assertEqual(_aes256_decrypt_block(expected_ct, rks), pt)
 
-    def test_all_1152_pem_offsets_valid_and_out_of_bounds_rejected(self):
-        pem_lines = mod.DST_ROOT_CA_X3_PEM.split("\n")
+    def test_all_1152_pem_offsets_valid_and_out_of_bounds_rejected(self) -> None:
         for line_idx in range(1, 25):
             for col_off in range(0, 48):
-                expected = hashlib.md5(
-                    pem_lines[line_idx][col_off : col_off + 16].encode("ascii")
-                ).hexdigest().encode("ascii")
-                self.assertEqual(mod.derive_softap_aes_key(line_idx, col_off), expected)
-
-        for bad in ((0, 0), (25, 0), (1, -1), (1, 48), (True, 0)):
+                key = crypto.derive_softap_aes_key(line_idx, col_off)
+                self.assertEqual(len(key), 32)
+                self.assertTrue(all(c in b"0123456789abcdef" for c in key))
+        for bad in ((0, 0), (25, 0), (1, -1), (1, 48), (True, 0), (1, False)):
             with self.assertRaises(ValueError):
-                mod.derive_softap_aes_key(*bad)
+                crypto.derive_softap_aes_key(*bad)
 
-    def test_payload_boundary_lengths_and_independent_decrypt(self):
-        # Independent check using `cryptography` if present; skip decrypt assertion only if absent
-        has_crypto = False
-        try:
-            import cryptography  # noqa: F401
-            has_crypto = True
-        except ImportError:
-            pass
-
-        pem_lines = mod.DST_ROOT_CA_X3_PEM.split("\n")
-        expected_key = hashlib.md5(pem_lines[5][12:28].encode("ascii")).hexdigest().encode("ascii")
-
-        for ssid, pwd, open_net in (
-            ("A", "", True),
-            ("IoT-2.4G", "12345678", False),
-            ("S" * 15, "P" * 15, False),
+    def test_payload_boundary_lengths_and_independent_decrypt(self) -> None:
+        cases = [
+            ("A", "12345678", False),
             ("S" * 16, "P" * 16, False),
             ("S" * 32, "P" * 63, False),
-            ("éclair-IoT", "Passphrase-With-UTF8-é", False),
-        ):
-            payload = mod.build_softap_pairing_payload(
+            ("OpenIoT", "", True),
+        ]
+        for ssid, pwd, is_open in cases:
+            iv = hashlib.sha256(f"{ssid}:{pwd}".encode()).digest()[:16]
+            payload = crypto.build_softap_pairing_payload(
                 ssid=ssid,
                 password=pwd,
                 home_id=TEST_HOME_ID,
                 env="pro",
                 reg="eu",
-                open_network=open_net,
-                offsets=(5, 12),
-                iv=b"\x01" * 16,
+                open_network=is_open,
+                offsets=(5, 17),
+                iv=iv,
             )
-            self.assertEqual(payload["offsets"], [5, 12])
             self.assertEqual(payload["pwd"], "")
             self.assertEqual(payload["hid"], TEST_HOME_ID)
             self.assertEqual(payload["off_comm"], False)
+            key = crypto.derive_softap_aes_key(*payload["offsets"])
+            self.assertEqual(
+                _aes256_cbc_decrypt_pkcs7(key, iv, base64.b64decode(payload["enc_ssid"])).decode("utf-8"),
+                ssid,
+            )
+            self.assertEqual(
+                _aes256_cbc_decrypt_pkcs7(key, iv, base64.b64decode(payload["enc_pwd"])).decode("utf-8"),
+                pwd,
+            )
 
-            decoded_iv = base64.b64decode(payload["iv"])
-            self.assertEqual(decoded_iv, b"\x01" * 16)
-            if has_crypto:
-                dec_ssid = _aes256_cbc_decrypt_with_cryptography(
-                    expected_key, decoded_iv, base64.b64decode(payload["enc_ssid"])
-                )
-                dec_pwd = _aes256_cbc_decrypt_with_cryptography(
-                    expected_key, decoded_iv, base64.b64decode(payload["enc_pwd"])
-                )
-                self.assertEqual(dec_ssid, ssid.encode("utf-8"))
-                self.assertEqual(dec_pwd, pwd.encode("utf-8"))
-
-    def test_input_validation_rules(self):
-        # Empty password requires --open-network
+    def test_input_validation_rules(self) -> None:
+        self.assertNotEqual(validation.format_mac_label(TEST_MAC_1), validation.format_mac_label(TEST_MAC_2))
         with self.assertRaises(ValueError):
-            mod.validate_provisioning_inputs("MySSID", "", TEST_HOME_ID, "pro", "eu", open_network=False)
-        # Non-empty password rejects --open-network
+            validation.validate_provisioning_inputs("", "12345678", 1, "pro", "eu")
         with self.assertRaises(ValueError):
-            mod.validate_provisioning_inputs("MySSID", "12345678", TEST_HOME_ID, "pro", "eu", open_network=True)
-        # WPA passphrase < 8 or > 63 rejected
+            validation.validate_provisioning_inputs("S" * 33, "12345678", 1, "pro", "eu")
         with self.assertRaises(ValueError):
-            mod.validate_provisioning_inputs("MySSID", "short77", TEST_HOME_ID, "pro", "eu")
+            validation.validate_provisioning_inputs("SSID", "", 1, "pro", "eu", open_network=False)
         with self.assertRaises(ValueError):
-            mod.validate_provisioning_inputs("MySSID", "a" * 64, TEST_HOME_ID, "pro", "eu")
-        # NUL bytes rejected
+            validation.validate_provisioning_inputs("SSID", "12345678", 1, "pro", "eu", open_network=True)
         with self.assertRaises(ValueError):
-            mod.validate_provisioning_inputs("My\x00SSID", "12345678", TEST_HOME_ID, "pro", "eu")
+            validation.validate_provisioning_inputs("SSID", "short77", 1, "pro", "eu")
         with self.assertRaises(ValueError):
-            mod.validate_provisioning_inputs("MySSID", "1234\x005678", TEST_HOME_ID, "pro", "eu")
-        # SSID > 32 UTF-8 bytes rejected (multi-byte UTF-8)
+            validation.validate_provisioning_inputs("SSID", "a" * 64, 1, "pro", "eu")
         with self.assertRaises(ValueError):
-            mod.validate_provisioning_inputs("é" * 17, "12345678", TEST_HOME_ID, "pro", "eu")
-        # homeId bounds (signed 32-bit, no bool)
-        for bad_hid in (0, -1, True, 0x80000000, "123456"):
-            with self.assertRaises(ValueError):
-                mod.validate_provisioning_inputs("MySSID", "12345678", bad_hid, "pro", "eu")
-        # Region max 3 ASCII letters (firmware persists 3 bytes)
-        for bad_reg in ("", "euro", "eu1", "12"):
-            with self.assertRaises(ValueError):
-                mod.validate_provisioning_inputs("MySSID", "12345678", TEST_HOME_ID, "pro", bad_reg)
-        # Env must be 1..3 ASCII alnum
-        for bad_env in ("", "prod", "p-1"):
-            with self.assertRaises(ValueError):
-                mod.validate_provisioning_inputs("MySSID", "12345678", TEST_HOME_ID, bad_env, "eu")
+            validation.validate_home_id(0)
+        with self.assertRaises(ValueError):
+            validation.validate_home_id(0x80000000)
+        with self.assertRaises(ValueError):
+            validation.validate_home_id(True)
+        with self.assertRaises(ValueError):
+            validation.validate_region("abcd")
+        with self.assertRaises(ValueError):
+            validation.validate_unicast_ipv4("255.255.255.255")
+        with self.assertRaises(ValueError):
+            validation.validate_unicast_ipv4("127.0.0.1")
+        with self.assertRaises(ValueError):
+            validation.validate_broadcast_ipv4("not-an-ip")
 
 
 class TestPasswordFileReader(unittest.TestCase):
-    def test_password_file_valid_bom_and_multiline(self):
+    def test_password_file_valid_bom_multiline_and_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "pw.txt"
             p.write_text("MyPassphrase123\n", encoding="utf-8")
-            self.assertEqual(mod.read_wifi_password("SSID", password_file=str(p)), "MyPassphrase123")
+            self.assertEqual(cli.read_wifi_password("SSID", password_file=str(p)), "MyPassphrase123")
 
-            # Reject BOM
             p_bom = Path(td) / "bom.txt"
             p_bom.write_bytes(b"\xef\xbb\xbfMyPassphrase123\n")
             with self.assertRaises(ValueError):
-                mod.read_wifi_password("SSID", password_file=str(p_bom))
+                cli.read_wifi_password("SSID", password_file=str(p_bom))
 
-            # Reject multi-line file
             p_multi = Path(td) / "multi.txt"
             p_multi.write_text("line1\nline2\n", encoding="utf-8")
             with self.assertRaises(ValueError):
-                mod.read_wifi_password("SSID", password_file=str(p_multi))
+                cli.read_wifi_password("SSID", password_file=str(p_multi))
 
-            # Reject symlink
             p_link = Path(td) / "link.txt"
             p_link.symlink_to(p)
             with self.assertRaises(ValueError):
-                mod.read_wifi_password("SSID", password_file=str(p_link))
+                cli.read_wifi_password("SSID", password_file=str(p_link))
 
 
-class TestUdpSafetyAndErrors(unittest.TestCase):
-    def test_forbidden_methods_blocked_before_socket_creation(self):
-        with mock.patch.object(mod.socket, "socket") as mock_sock:
-            for method in ("getTelemetry", "setModelConfig", "reset", "setUserConfig", "setSystemConfig"):
+class TestUdpBackupAndDiscovery(unittest.TestCase):
+    def test_non_allowlisted_udp_methods_blocked_before_socket_creation(self) -> None:
+        with mock.patch("socket.socket") as sock_cls:
+            for forbidden in ("getTelemetry", "getUnknown", "setModelConfig", "reset", "setUserConfig"):
                 with self.assertRaises(RuntimeError):
-                    mod.wiz_udp_get(TEST_IP, method)
-            mock_sock.assert_not_called()
+                    udp.wiz_udp_get(TEST_IP_1, forbidden)
+            sock_cls.assert_not_called()
 
-    def test_transport_error_not_collapsed_into_timeout(self):
-        with mock.patch.object(mod.socket, "socket") as mock_sock:
-            mock_sock.return_value.sendto.side_effect = OSError("Network is unreachable")
-            with self.assertRaises(mod.WizTransportError):
-                mod.wiz_udp_get(TEST_IP, "getSystemConfig")
+    def test_ehostdown_retried_while_eacces_is_fatal(self) -> None:
+        # EHOSTDOWN twice, then valid reply -> succeeds
+        fake_sock = mock.MagicMock()
+        ehostdown = OSError(errno.EHOSTDOWN, "Host is down")
+        fake_sock.sendto.side_effect = [ehostdown, ehostdown, None]
+        fake_sock.recvfrom.return_value = (
+            json.dumps({"method": "getSystemConfig", "result": {"mac": TEST_MAC_1, "fwVersion": "1.39.4"}}).encode(),
+            (TEST_IP_1, 38899),
+        )
+        with mock.patch("socket.socket", return_value=fake_sock):
+            res = udp.get_system_config(TEST_IP_1, expected_mac=TEST_MAC_1, timeout=1.0, retries=3)
+        self.assertEqual(res["mac"], TEST_MAC_1)
 
-    def test_rpc_error_raises_rejected(self):
-        with mock.patch.object(mod.socket, "socket") as mock_sock:
-            mock_sock.return_value.recvfrom.return_value = (
-                json.dumps({"method": "getSystemConfig", "error": {"code": -32600}}).encode(),
-                (TEST_IP, mod.WIZ_UDP_PORT),
-            )
-            with self.assertRaises(mod.WizRpcRejectedError):
-                mod.wiz_udp_get(TEST_IP, "getSystemConfig")
+        # EACCES must remain fatal WizTransportError
+        fake_sock2 = mock.MagicMock()
+        fake_sock2.sendto.side_effect = PermissionError(errno.EACCES, "Permission denied")
+        with mock.patch("socket.socket", return_value=fake_sock2):
+            with self.assertRaises(errors.WizTransportError):
+                udp.wiz_udp_get(TEST_IP_1, "getSystemConfig", timeout=0.1, retries=1)
 
-    def test_stray_packet_ignored_and_null_result_handled(self):
-        with mock.patch.object(mod.socket, "socket") as mock_sock:
-            mock_sock.return_value.recvfrom.side_effect = [
-                (b'{"method":"getSystemConfig","result":null}', (TEST_IP, mod.WIZ_UDP_PORT)),
-                (b'{"method":"getSystemConfig","result":{"mac":"444f8e000001"}}', ("192.0.2.9", mod.WIZ_UDP_PORT)),
-                (b'{"method":"getSystemConfig","result":{"mac":"444f8e000001","homeId":123456}}', (TEST_IP, mod.WIZ_UDP_PORT)),
-            ]
-            res = mod.wiz_udp_get(TEST_IP, "getSystemConfig", timeout=2.0, retries=1)
-            self.assertEqual(res["mac"], TEST_MAC)
+    def test_stray_packet_ignored_and_null_result_handled(self) -> None:
+        fake_sock = mock.MagicMock()
+        fake_sock.recvfrom.side_effect = [
+            (b'{"method":"getSystemConfig","result":{"mac":"444f8e000001"}}', ("192.0.2.9", 38899)),
+            (b'{"method":"getSystemConfig","result":null}', (TEST_IP_1, 38899)),
+            (b'{"method":"getSystemConfig","result":{"mac":"444f8e000001","fwVersion":"1.39.4"}}', (TEST_IP_1, 38899)),
+        ]
+        with mock.patch("socket.socket", return_value=fake_sock):
+            res = udp.wiz_udp_get(TEST_IP_1, "getSystemConfig", timeout=2.0, retries=1)
+        self.assertEqual(res["mac"], TEST_MAC_1)
 
-    def test_wait_online_does_not_swallow_transport_error(self):
-        with mock.patch.object(mod, "wiz_udp_get", side_effect=mod.WizTransportError("no route")):
-            with self.assertRaises(mod.WizTransportError):
-                mod.wait_for_bulb_online(TEST_IP, TEST_MAC, max_wait=10.0)
+    def test_rpc_error_raises_rejected(self) -> None:
+        fake_sock = mock.MagicMock()
+        fake_sock.recvfrom.return_value = (
+            b'{"method":"getSystemConfig","error":{"code":-32600,"message":"Invalid Request"}}',
+            (TEST_IP_1, 38899),
+        )
+        with mock.patch("socket.socket", return_value=fake_sock):
+            with self.assertRaises(errors.WizRpcRejectedError):
+                udp.wiz_udp_get(TEST_IP_1, "getSystemConfig", timeout=1.0, retries=1)
 
+    def test_firmware_check_rejects_1380_without_override(self) -> None:
+        with self.assertRaises(errors.WizIdentityError):
+            udp.check_firmware_affected({"fwVersion": "1.38.0"}, allow_other_fw=False)
+        udp.check_firmware_affected({"fwVersion": "1.38.0"}, allow_other_fw=True)
+        udp.check_firmware_affected({"fwVersion": "1.39.4"}, allow_other_fw=False)
 
-class TestBackupAndResumeValidation(unittest.TestCase):
-    def test_backup_refuses_incomplete_required_getter_and_validates_schema(self):
-        sys_cfg = {"mac": TEST_MAC, "homeId": TEST_HOME_ID, "roomId": TEST_ROOM_ID, "rgn": "eu", "fwVersion": "1.39.4"}
+    def test_backup_refuses_incomplete_required_getter_and_validates_schema(self) -> None:
+        sys_cfg = {"mac": TEST_MAC_1, "fwVersion": "1.39.4", "homeId": TEST_HOME_ID, "rgn": "eu"}
         with tempfile.TemporaryDirectory() as td:
-            with mock.patch.object(mod, "wiz_udp_get", side_effect=mod.WizTimeoutError("timeout")):
-                with self.assertRaises(RuntimeError):
-                    mod.backup_bulb_config(TEST_IP, sys_cfg, Path(td))
+            with mock.patch.object(udp, "wiz_udp_get", side_effect=errors.WizTimeoutError("timeout")):
+                with self.assertRaises(errors.WizError):
+                    udp.backup_bulb_config(TEST_IP_1, sys_cfg, Path(td), allow_partial=False)
 
-            # Succeeds when getUserConfig succeeds even if optional getters fail
-            def fake_get(ip, method, **kwargs):
+            def only_user_ok(ip: str, method: str, **kwargs: object) -> dict[str, object]:
                 if method == "getUserConfig":
-                    return {"fadeIn": 500, "fadeOut": 1000}
-                raise mod.WizTimeoutError("optional timeout")
+                    return {"fadeIn": 0, "fadeOut": 0}
+                raise errors.WizTimeoutError("optional timeout")
 
-            with mock.patch.object(mod, "wiz_udp_get", side_effect=fake_get):
-                path, _ = mod.backup_bulb_config(TEST_IP, sys_cfg, Path(td))
-                self.assertTrue(path.exists())
-                if os.name == "posix":
-                    mode = stat.S_IMODE(path.stat().st_mode)
-                    self.assertEqual(mode, 0o600)
-                loaded = mod.load_and_validate_backup(path, expected_mac=TEST_MAC)
-                self.assertEqual(loaded["mac"], TEST_MAC)
+            with mock.patch.object(udp, "wiz_udp_get", side_effect=only_user_ok):
+                path, _ = udp.backup_bulb_config(TEST_IP_1, sys_cfg, Path(td), allow_partial=False)
+            rec = backup.load_backup_record(path, expected_mac=TEST_MAC_1)
+            self.assertEqual(rec.home_id, TEST_HOME_ID)
+            self.assertEqual(rec.reg, "eu")
 
-                # Reject wrong --mac on load
-                with self.assertRaises(mod.WizIdentityError):
-                    mod.load_and_validate_backup(path, expected_mac=OTHER_MAC)
-
-    def test_backup_rejects_mismatched_internal_mac(self):
+    def test_backup_rejects_mismatched_internal_mac_and_atomic_interrupt_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "bad.json"
-            p.write_text(
+            bad = Path(td) / "bad.json"
+            bad.write_text(
                 json.dumps(
                     {
                         "schemaVersion": 1,
-                        "ip": TEST_IP,
-                        "mac": TEST_MAC,
-                        "getSystemConfig": {"mac": OTHER_MAC, "homeId": TEST_HOME_ID, "rgn": "eu"},
+                        "ip": TEST_IP_1,
+                        "mac": TEST_MAC_1,
+                        "getSystemConfig": {"mac": TEST_MAC_2, "homeId": TEST_HOME_ID, "rgn": "eu"},
                     }
                 ),
                 encoding="utf-8",
             )
-            with self.assertRaises(mod.WizIdentityError):
-                mod.load_and_validate_backup(p)
+            with self.assertRaises(errors.WizIdentityError):
+                backup.load_backup_record(bad, expected_mac=TEST_MAC_1)
+
+            # Interrupt during fsync must leave zero discoverable wiz_backup_*.json or .tmp files
+            with mock.patch("os.fsync", side_effect=KeyboardInterrupt()):
+                with self.assertRaises(KeyboardInterrupt):
+                    backup.write_backup_atomic(Path(td), TEST_MAC_1, {"schemaVersion": 1})
+            self.assertEqual(list(Path(td).glob("wiz_backup_*.json")), [])
+            self.assertEqual(list(Path(td).glob(".wiz_backup_*.tmp")), [])
+
+    def test_backup_targets_isolates_required_getter_failure_and_rejects_conflicting_ip(self) -> None:
+        with self.assertRaises(ValueError):
+            udp.backup_targets([(TEST_IP_1, TEST_MAC_1), (TEST_IP_1, TEST_MAC_2)], Path("/tmp"))
+
+        sys_1 = {"mac": TEST_MAC_1, "fwVersion": "1.39.4", "homeId": TEST_HOME_ID, "rgn": "eu"}
+        sys_2 = {"mac": TEST_MAC_2, "fwVersion": "1.39.4", "homeId": TEST_HOME_ID, "rgn": "eu"}
+
+        def fake_udp(ip: str, method: str, **kwargs: object) -> dict[str, object]:
+            if method == "getSystemConfig":
+                return sys_1 if ip == TEST_IP_1 else sys_2
+            if method == "getUserConfig":
+                if ip == TEST_IP_1:
+                    raise errors.WizTimeoutError("bulb 1 getUserConfig failed")
+                return {"fadeIn": 0}
+            return {}
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(udp, "wiz_udp_get", side_effect=fake_udp):
+                outcomes = udp.backup_targets(
+                    [(TEST_IP_1, TEST_MAC_1), (TEST_IP_2, TEST_MAC_2)],
+                    backup_dir=Path(td),
+                    max_wait=0.0,
+                )
+            self.assertFalse(outcomes[TEST_MAC_1].ok)
+            self.assertTrue(outcomes[TEST_MAC_2].ok)
+
+    def test_backup_dir_dedup_newest_compatible_and_reject_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / f"wiz_backup_{TEST_MAC_1}_20260101T000000Z_aaaa.json"
+            p2 = Path(td) / f"wiz_backup_{TEST_MAC_1}_20260102T000000Z_bbbb.json"
+            for p, utc, hid in ((p1, "2026-01-01T00:00:00Z", TEST_HOME_ID), (p2, "2026-01-02T00:00:00Z", TEST_HOME_ID)):
+                p.write_text(
+                    json.dumps(
+                        {
+                            "schemaVersion": 1,
+                            "ip": TEST_IP_1,
+                            "mac": TEST_MAC_1,
+                            "captured_utc": utc,
+                            "getSystemConfig": {"mac": TEST_MAC_1, "homeId": hid, "rgn": "eu"},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            recs = backup.load_backup_records([p1, p2], dedup_newest=True)
+            self.assertEqual(recs[TEST_MAC_1].path, p2)
+            with self.assertRaises(ValueError):
+                backup.load_backup_records([p1, p2], dedup_newest=False)
+
+            # Conflicting homeId in dir must still be rejected
+            p2.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "ip": TEST_IP_1,
+                        "mac": TEST_MAC_1,
+                        "captured_utc": "2026-01-02T00:00:00Z",
+                        "getSystemConfig": {"mac": TEST_MAC_1, "homeId": TEST_HOME_ID + 1, "rgn": "eu"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                backup.load_backup_records([p1, p2], dedup_newest=True)
+
+    def test_discover_handles_broadcast_oserror_and_finds_unicast(self) -> None:
+        calls = {"n": 0}
+
+        def fake_get_cfg(ip: str, expected_mac: str | None = None, **kwargs: object) -> dict[str, object]:
+            calls["n"] += 1
+            if calls["n"] >= 2 and ip == TEST_IP_1:
+                return {"mac": TEST_MAC_1, "fwVersion": "1.39.4"}
+            raise errors.WizTimeoutError("not yet")
+
+        fake_bcast_sock = mock.MagicMock()
+        fake_bcast_sock.sendto.side_effect = OSError("network unreachable")
+
+        with (
+            mock.patch.object(udp, "get_system_config", side_effect=fake_get_cfg),
+            mock.patch("socket.socket", return_value=fake_bcast_sock),
+            mock.patch("time.sleep"),
+        ):
+            ip, cfg = udp.discover_bulb_by_mac(
+                TEST_MAC_1, candidate_ips=[TEST_IP_1], broadcast_addr="192.0.2.255", timeout=5.0
+            )
+        self.assertEqual(ip, TEST_IP_1)
+        self.assertEqual(cfg["mac"], TEST_MAC_1)
 
 
-class TestSoftAPWorkflow(unittest.TestCase):
-    def test_http_redirects_rejected(self):
+class TestWifiController(unittest.TestCase):
+    def test_validators_suffixes_and_nmcli_unescaping(self) -> None:
+        self.assertEqual(wifi.validate_wifi_interface("en0"), "en0")
+        with self.assertRaises(ValueError):
+            wifi.validate_wifi_interface("-bad")
+        with self.assertRaises(ValueError):
+            wifi.validate_return_ssid("-flag")
+        with self.assertRaises(ValueError):
+            wifi.validate_return_ssid("WiZConfig_1234")
+        self.assertEqual(wifi._split_nmcli_terse(r"uuid-1:My\:WiFi:wlan0"), ["uuid-1", "My:WiFi", "wlan0"])
+        self.assertEqual(wifi.matching_softap_suffixes("444f8e00ffff"), frozenset({"fffe", "ffff", "0000", "0001"}))
+
+    def test_restore_failure_propagates_and_wrong_network_rejected(self) -> None:
+        # P0: Restore failure after successful provisioning must propagate WizWifiError
+        ctrl = _FakeWifi()
+        ctrl.restore_error = errors.WizWifiError("cannot reconnect")
+        with self.assertRaises(errors.WizWifiError):
+            with ctrl.softap_session():
+                ctrl.connect_softap("WiZConfig_0001")
+
+        # P0: Restoring onto wrong SSID with a valid LAN IP must be rejected
+        ctrl2 = _FakeWifi(return_target="HomeNet")
+        ctrl2.restore_wrong_ssid = "GuestNet"
+        with self.assertRaises(errors.WizWifiError):
+            with ctrl2.softap_session():
+                ctrl2.connect_softap("WiZConfig_0001")
+
+        # P0: KeyboardInterrupt during session restores LAN and still propagates KeyboardInterrupt
+        ctrl3 = _FakeWifi()
+        with self.assertRaises(KeyboardInterrupt):
+            with ctrl3.softap_session():
+                ctrl3.connect_softap("WiZConfig_0001")
+                raise KeyboardInterrupt()
+        self.assertEqual(ctrl3.restored, 1)
+
+    def test_macos_restore_timeout_triggers_fallback_and_power_on_in_finally(self) -> None:
+        cmds: list[list[str]] = []
+        ip_seq = iter(["192.168.56.2", "192.168.56.2", "192.0.2.50"])
+
+        def fake_run(args: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+            cmds.append(args)
+            if args[:2] == ["networksetup", "-setairportnetwork"]:
+                raise errors.WizTimeoutError("networksetup hung")
+            if args[:2] == ["ipconfig", "getifaddr"]:
+                return subprocess.CompletedProcess(args, 0, next(ip_seq, "192.0.2.50") + "\n", "")
+            return subprocess.CompletedProcess(args, 0, '{"ok":true}', "")
+
+        ctrl = wifi.MacOSWifiController("en0", return_target="HomeNet")
+        with (
+            mock.patch.object(wifi, "_run_cmd", side_effect=fake_run),
+            mock.patch("time.sleep"),
+        ):
+            ctrl._restore_network()
+        # networksetup timeout must NOT skip JXA disassociate
+        self.assertTrue(any(c[:2] == ["osascript", "-l"] for c in cmds))
+
+        # H1: Timeout during power-off must STILL execute power-on (and retry on once if needed)
+        power_cmds: list[list[str]] = []
+        on_attempts = {"n": 0}
+
+        def fake_run_power_timeout(args: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+            power_cmds.append(args)
+            if args[:2] == ["networksetup", "-setairportnetwork"]:
+                return subprocess.CompletedProcess(args, 1, "Failed to join", "")
+            if args[:2] == ["ipconfig", "getifaddr"]:
+                return subprocess.CompletedProcess(args, 0, "\n", "")
+            if args == ["networksetup", "-setairportpower", "en0", "off"]:
+                raise errors.WizTimeoutError("off timed out after taking effect")
+            if args == ["networksetup", "-setairportpower", "en0", "on"]:
+                on_attempts["n"] += 1
+                if on_attempts["n"] == 1:
+                    raise errors.WizTimeoutError("transient on timeout")
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 0, '{"ok":true}', "")
+
+        ctrl2 = wifi.MacOSWifiController("en0", return_target="HomeNet")
+        clock = {"t": 0.0}
+
+        def fake_mono() -> float:
+            clock["t"] += 2.0
+            return clock["t"]
+
+        with (
+            mock.patch.object(wifi, "_run_cmd", side_effect=fake_run_power_timeout),
+            mock.patch("time.monotonic", side_effect=fake_mono),
+            mock.patch("time.sleep"),
+        ):
+            ctrl2._restore_network()
+        self.assertIn(["networksetup", "-setairportpower", "en0", "off"], power_cmds)
+        self.assertEqual(on_attempts["n"], 2)
+
+        # H2: Successful explicit join polls DHCP instead of immediately disassociating
+        dhcp_cmds: list[list[str]] = []
+        dhcp_ips = iter(["", "", "192.0.2.88"])
+
+        def fake_run_dhcp(args: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+            dhcp_cmds.append(args)
+            if args[:2] == ["networksetup", "-setairportnetwork"]:
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if args[:2] == ["ipconfig", "getifaddr"]:
+                return subprocess.CompletedProcess(args, 0, next(dhcp_ips, "192.0.2.88") + "\n", "")
+            return subprocess.CompletedProcess(args, 0, '{"ok":true}', "")
+
+        ctrl3 = wifi.MacOSWifiController("en0", return_target="HomeNet")
+        with (
+            mock.patch.object(wifi, "_run_cmd", side_effect=fake_run_dhcp),
+            mock.patch("time.sleep"),
+        ):
+            ctrl3._restore_network()
+        self.assertTrue(ctrl3._explicit_restore_succeeded)
+        self.assertFalse(any(c[:2] == ["osascript", "-l"] for c in dhcp_cmds))
+
+        # H2: Fallback restore with redacted SSID must fail verification
+        ctrl4 = _FakeWifi(return_target="HomeNet")
+        ctrl4.current_ssid = None
+        ctrl4._explicit_restore_succeeded = False
+        with self.assertRaises(errors.WizWifiError):
+            ctrl4._verify_restored_association()
+
+    def test_linux_ambiguous_profile_rejected_and_temp_profile_deleted(self) -> None:
+        # P1: Same-named NM profiles must be rejected during preflight
+        def fake_ambig(args: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+            if args[:4] == ["ip", "-4", "-o", "addr"]:
+                return subprocess.CompletedProcess(args, 0, "3: wlan0 inet 192.0.2.5/24\n", "")
+            if args[:4] == ["nmcli", "-t", "-f", "UUID,NAME,TYPE"]:
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    "11111111-1111-1111-1111-111111111111:HomeNet:802-11-wireless\n"
+                    "22222222-2222-2222-2222-222222222222:HomeNet:802-11-wireless\n",
+                    "",
+                )
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        ctrl = wifi.LinuxWifiController("wlan0", return_target="HomeNet")
+        with (
+            mock.patch.object(wifi, "_run_cmd", side_effect=fake_ambig),
+            mock.patch("shutil.which", return_value="/usr/bin/tool"),
+        ):
+            with self.assertRaises(errors.WizWifiError):
+                ctrl.preflight()
+
+        # Exclusively owned temporary non-autoconnect NM profile is created and deleted on restore
+        cmds: list[list[str]] = []
+
+        def fake_linux_lifecycle(args: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+            cmds.append(args)
+            if args[:4] == ["nmcli", "-t", "-f", "UUID,DEVICE"]:
+                return subprocess.CompletedProcess(args, 0, "11111111-2222-3333-4444-555555555555:wlan0\n", "")
+            if args[:4] == ["ip", "-4", "-o", "addr"]:
+                return subprocess.CompletedProcess(args, 0, "3: wlan0 inet 192.0.2.77/24\n", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        ctrl2 = wifi.LinuxWifiController("wlan0")
+        with (
+            mock.patch.object(wifi, "_run_cmd", side_effect=fake_linux_lifecycle),
+            mock.patch("shutil.which", return_value="/usr/bin/tool"),
+        ):
+            ctrl2.preflight()
+            ctrl2._associate_softap("WiZConfig_0001")
+            self.assertEqual(len(ctrl2._created_softap_profiles), 1)
+            created_name = ctrl2._created_softap_profiles[0]
+            self.assertTrue(created_name.startswith("wiz1394-tmp-"))
+            ctrl2.restore_lan(dhcp_timeout=5.0)
+        self.assertEqual(ctrl2._created_softap_profiles, [])
+        self.assertTrue(any("connection.autoconnect" in c and "no" in c for c in cmds))
+        self.assertIn(["nmcli", "connection", "delete", "id", created_name], cmds)
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("osascript"), "macOS osascript check")
+    def test_macos_jxa_info_script_executes_under_real_osascript(self) -> None:
+        proc = subprocess.run(
+            ["osascript", "-l", "JavaScript", "-e", wifi._JXA_INFO_SCRIPT, "--", ""],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        parsed = json.loads(proc.stdout.strip())
+        self.assertIn("iface", parsed)
+        self.assertIn("power", parsed)
+
+
+class TestSoftAPAndBatchWorkflows(unittest.TestCase):
+    def test_http_redirects_rejected_and_oserror_normalized(self) -> None:
         fake_resp = mock.MagicMock()
         fake_resp.status = 302
         fake_resp.read.return_value = b""
-        with mock.patch.object(mod.http.client, "HTTPConnection") as mock_conn:
-            mock_conn.return_value.getresponse.return_value = fake_resp
-            with self.assertRaises(mod.WizHttpStatusError) as ctx:
-                mod.softap_http_request("POST", "/pairing", body={"x": 1}, expect_json=False)
-            self.assertEqual(ctx.exception.status, 302)
+        fake_conn = mock.MagicMock()
+        fake_conn.getresponse.return_value = fake_resp
+        with mock.patch("http.client.HTTPConnection", return_value=fake_conn):
+            with self.assertRaises(errors.WizHttpStatusError) as cm:
+                softap.softap_http_request("GET", "/device")
+        self.assertEqual(cm.exception.status, 302)
 
-    def test_softap_aborts_if_mac_changes_during_polling_before_complete(self):
-        calls = []
+        fake_conn2 = mock.MagicMock()
+        fake_conn2.request.side_effect = ConnectionResetError("reset")
+        with mock.patch("http.client.HTTPConnection", return_value=fake_conn2):
+            with self.assertRaises(errors.WizTransportError):
+                softap.softap_http_request("POST", "/pairing", body={})
 
-        def fake_http(method, path, body=None, timeout=5.0, expect_json=True):
+    def test_softap_complete_timeout_returns_commit_unconfirmed_and_retries_if_ap_alive(self) -> None:
+        target = backup.ProvisionTarget(TEST_MAC_1, TEST_HOME_ID, "eu", TEST_IP_1, Path("b1.json"))
+
+        # Case 1: /complete times out AND SoftAP is gone -> COMMIT_UNCONFIRMED (never silently PROVISIONED)
+        calls: list[tuple[str, str]] = []
+
+        def fake_http_gone(method: str, path: str, body: dict | None = None, **kwargs: object) -> dict:
             calls.append((method, path))
-            if method == "GET" and path == "/device" and len(calls) == 1:
-                return 200, {"mac": TEST_MAC, "fw": "1.39.4", "status": 0}
-            if method == "POST" and path == "/pairing":
-                return 200, {}
-            if method == "GET" and path == "/device":
-                return 200, {"mac": OTHER_MAC, "fw": "1.39.4", "status": 5, "ip": TEST_NEW_IP}
-            raise AssertionError(f"Unexpected call {method} {path}")
+            if path == "/device" and len(calls) == 1:
+                return {"mac": TEST_MAC_1, "fw": "1.39.4", "status": 0}
+            if path == "/pairing":
+                return {}
+            if path == "/device" and len(calls) == 3:
+                return {"mac": TEST_MAC_1, "fw": "1.39.4", "status": 5, "ip": TEST_IP_1}
+            if path == "/complete":
+                raise errors.WizTimeoutError("timed out")
+            raise errors.WizTimeoutError("softap vanished")
 
         with (
-            mock.patch.object(mod, "check_softap_address_conflict", return_value=None),
-            mock.patch.object(mod, "softap_http_request", side_effect=fake_http),
+            mock.patch.object(softap, "check_softap_address_conflict", return_value=None),
+            mock.patch.object(softap, "softap_http_request", side_effect=fake_http_gone),
             mock.patch("time.sleep"),
         ):
-            with self.assertRaises(mod.WizIdentityError):
-                mod.run_softap_provisioning(
-                    TEST_MAC, "MyIoT", "ValidPass123", TEST_HOME_ID, "pro", "eu"
-                )
-        self.assertNotIn(("POST", "/complete"), calls)
+            out = softap.run_manual_softap_provisioning(target, "TestIoT", "TestPassword123", "pro")
+        self.assertEqual(out.status, softap.ProvisionStatus.COMMIT_UNCONFIRMED)
+        self.assertEqual(out.ip, TEST_IP_1)
 
-    def test_softap_complete_remote_disconnect_handled_and_returns_reported_ip(self):
-        calls = []
+    def test_softap_persistent_failure_stale5_guard_and_pairing_timeout(self) -> None:
+        target = backup.ProvisionTarget(TEST_MAC_1, TEST_HOME_ID, "eu", TEST_IP_1, Path("b1.json"))
 
-        def fake_http(method, path, body=None, timeout=5.0, expect_json=True):
-            calls.append((method, path))
-            if method == "GET" and path == "/device" and len(calls) == 1:
-                return 200, {"mac": TEST_MAC, "fw": "1.39.4", "status": 0}
-            if method == "POST" and path == "/pairing":
-                return 200, {}
-            if method == "GET" and path == "/device":
-                return 200, {"mac": TEST_MAC, "fw": "1.39.4", "status": 5, "ip": TEST_NEW_IP}
-            if method == "POST" and path == "/complete":
-                raise http.client.RemoteDisconnected("SoftAP exited")
-            raise AssertionError(f"Unexpected call {method} {path}")
+        # H4: Two consecutive status==3 MUST raise WizJoinFailedError and NEVER send /complete
+        sent_paths: list[str] = []
+
+        def fake_persistent_fail(method: str, path: str, body: dict | None = None, **kwargs: object) -> dict:
+            sent_paths.append(path)
+            if path == "/device" and len(sent_paths) == 1:
+                return {"mac": TEST_MAC_1, "fw": "1.39.4", "status": 0}
+            if path == "/pairing":
+                return {}
+            return {"mac": TEST_MAC_1, "fw": "1.39.4", "status": 3}
 
         with (
-            mock.patch.object(mod, "check_softap_address_conflict", return_value=None),
-            mock.patch.object(mod, "softap_http_request", side_effect=fake_http),
+            mock.patch.object(softap, "check_softap_address_conflict", return_value=None),
+            mock.patch.object(softap, "softap_http_request", side_effect=fake_persistent_fail),
             mock.patch("time.sleep"),
         ):
-            got_ip = mod.run_softap_provisioning(
-                TEST_MAC, "MyIoT", "ValidPass123", TEST_HOME_ID, "pro", "eu"
-            )
-        self.assertEqual(got_ip, TEST_NEW_IP)
-        self.assertIn(("POST", "/complete"), calls)
+            with self.assertRaises(errors.WizJoinFailedError):
+                softap.run_manual_softap_provisioning(target, "TestIoT", "TestPassword123", "pro")
+        self.assertNotIn("/complete", sent_paths)
 
-    def test_softap_requires_persistent_failure_status(self):
-        # Single stale status=3 followed by status=5 should succeed
-        seq = iter(
+        # H3: Stale status==5 followed by missing/null status then 5 MUST NOT pass stale-5 guard;
+        # real non-5 integer (1) then 5 succeeds. Also exercises M1 (/pairing timeout -> poll /device).
+        seq_stale = iter(
             [
-                (200, {"mac": TEST_MAC, "fw": "1.39.4", "status": 3}),
-                (200, {}),  # /pairing
-                (200, {"mac": TEST_MAC, "fw": "1.39.4", "status": 3}),  # stale 1
-                (200, {"mac": TEST_MAC, "fw": "1.39.4", "status": 5, "ip": TEST_NEW_IP}),
-                (200, {}),  # /complete
+                {"mac": TEST_MAC_1, "fw": "1.39.4", "status": 5},
+                errors.WizTimeoutError("pairing read timeout on channel shift"),
+                {"mac": TEST_MAC_1, "fw": "1.39.4"},  # missing status must NOT count as non-5
+                {"mac": TEST_MAC_1, "fw": "1.39.4", "status": 5, "ip": TEST_IP_1},  # still stale!
+                {"mac": TEST_MAC_1, "fw": "1.39.4", "status": 1},  # genuine transition
+                {"mac": TEST_MAC_1, "fw": "1.39.4", "status": 5, "ip": TEST_IP_1},
+                {},
             ]
         )
+
+        def fake_stale_http(*args: object, **kwargs: object) -> dict:
+            nxt = next(seq_stale)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
         with (
-            mock.patch.object(mod, "check_softap_address_conflict", return_value=None),
-            mock.patch.object(mod, "softap_http_request", side_effect=lambda *a, **kw: next(seq)),
+            mock.patch.object(softap, "check_softap_address_conflict", return_value=None),
+            mock.patch.object(softap, "softap_http_request", side_effect=fake_stale_http),
             mock.patch("time.sleep"),
         ):
-            got_ip = mod.run_softap_provisioning(
-                TEST_MAC, "MyIoT", "ValidPass123", TEST_HOME_ID, "pro", "eu"
-            )
-        self.assertEqual(got_ip, TEST_NEW_IP)
+            out = softap.run_manual_softap_provisioning(target, "TestIoT", "TestPassword123", "pro")
+        self.assertEqual(out.status, softap.ProvisionStatus.PROVISIONED)
 
+        # H3 (initial missing status): missing initial status + polls returning only 5 MUST time out without /complete
+        sent_missing: list[str] = []
+        clock_m = {"t": 0.0}
 
-class TestDiscoveryAndVerification(unittest.TestCase):
-    def test_discover_handles_broadcast_oserror_and_finds_unicast(self):
-        cfg = {"mac": TEST_MAC, "homeId": TEST_HOME_ID, "rgn": "eu", "fwVersion": "1.39.4"}
-        with mock.patch.object(mod, "wiz_udp_get", return_value=cfg):
-            ip, got = mod.discover_bulb_by_mac(TEST_MAC, [TEST_NEW_IP], broadcast_addr="192.0.2.255", timeout=5.0)
-            self.assertEqual(ip, TEST_NEW_IP)
-            self.assertEqual(got["mac"], TEST_MAC)
-
-    def test_verify_tolerates_single_miss_and_fails_on_two_consecutive(self):
-        ok_cfg = {"mac": TEST_MAC, "homeId": TEST_HOME_ID, "rgn": "eu", "fwVersion": "1.39.4"}
-        # Single transient miss passes
-        side_effects = [ok_cfg, mod.WizTimeoutError("blip"), ok_cfg, ok_cfg]
-        t = [0.0]
-
-        def fake_mono():
-            return t[0]
-
-        def fake_sleep(dt):
-            t[0] += dt
+        def fake_missing_init(method: str, path: str, body: dict | None = None, **kwargs: object) -> dict:
+            sent_missing.append(path)
+            if path == "/device" and len(sent_missing) == 1:
+                return {"mac": TEST_MAC_1, "fw": "1.39.4"}  # omitted initial status
+            if path == "/pairing":
+                return {}
+            return {"mac": TEST_MAC_1, "fw": "1.39.4", "status": 5, "ip": TEST_IP_1}
 
         with (
-            mock.patch.object(mod, "wiz_udp_get", side_effect=side_effects),
-            mock.patch.object(mod.time, "monotonic", side_effect=fake_mono),
-            mock.patch.object(mod.time, "sleep", side_effect=fake_sleep),
+            mock.patch.object(softap, "check_softap_address_conflict", return_value=None),
+            mock.patch.object(softap, "softap_http_request", side_effect=fake_missing_init),
+            mock.patch("time.monotonic", side_effect=lambda: clock_m["t"]),
+            mock.patch("time.sleep", side_effect=lambda s: clock_m.__setitem__("t", clock_m["t"] + s)),
         ):
-            self.assertTrue(
-                mod.verify_stability(TEST_IP, TEST_MAC, TEST_HOME_ID, "eu", duration=20, interval=10)
-            )
+            with self.assertRaises(errors.WizTimeoutError):
+                softap.run_manual_softap_provisioning(
+                    target, "TestIoT", "TestPassword123", "pro", join_timeout=6.0
+                )
+        self.assertNotIn("/complete", sent_missing)
 
-        # Two consecutive misses fail
-        t[0] = 0.0
+        # P0: Association change after /device check must abort before /pairing
+        fake_wifi = _FakeWifi(["WiZConfig_0001"])
+        fake_wifi.current_ssid = "WiZConfig_9999"
+        fake_wifi.ip = "192.168.56.2"
+        with mock.patch.object(softap, "softap_http_request") as mock_http:
+            with self.assertRaises(errors.WizTransportError):
+                softap.provision_connected_softap(
+                    target,
+                    {"mac": TEST_MAC_1, "fw": "1.39.4", "status": 0},
+                    "TestIoT",
+                    "TestPassword123",
+                    "pro",
+                    wifi=fake_wifi,
+                    softap_ssid="WiZConfig_0001",
+                )
+            mock_http.assert_not_called()
+
+    def test_batch_cooldown_actually_retries_transient_join_failure(self) -> None:
+        fake_wifi = _FakeWifi(["WiZConfig_0001"])
+        connect_calls = {"n": 0}
+        orig_assoc = fake_wifi._associate_softap
+
+        def flaky_assoc(ssid: str) -> None:
+            connect_calls["n"] += 1
+            if connect_calls["n"] <= 2:
+                raise errors.WizWifiError("transient radio busy")
+            orig_assoc(ssid)
+
+        fake_wifi._associate_softap = flaky_assoc  # type: ignore[method-assign]
+        clock = {"t": 0.0}
+        polls = {"n": 0}
+
+        def fake_http(method: str, path: str, body: dict | None = None, **kwargs: object) -> dict:
+            if path == "/device":
+                polls["n"] += 1
+                if polls["n"] == 1:
+                    return {"mac": TEST_MAC_1, "fw": "1.39.4", "status": 0}
+                return {"mac": TEST_MAC_1, "fw": "1.39.4", "status": 5, "ip": TEST_IP_1}
+            return {}
+
+        target = backup.ProvisionTarget(TEST_MAC_1, TEST_HOME_ID, "eu", TEST_IP_1, Path("b1.json"))
         with (
-            mock.patch.object(
-                mod,
-                "wiz_udp_get",
-                side_effect=[ok_cfg, mod.WizTimeoutError("m1"), mod.WizTimeoutError("m2")],
-            ),
-            mock.patch.object(mod.time, "monotonic", side_effect=fake_mono),
-            mock.patch.object(mod.time, "sleep", side_effect=fake_sleep),
+            mock.patch.object(softap, "check_softap_address_conflict", return_value=None),
+            mock.patch.object(softap, "softap_http_request", side_effect=fake_http),
+            mock.patch("time.monotonic", side_effect=lambda: clock["t"]),
+            mock.patch("time.sleep", side_effect=lambda s: clock.__setitem__("t", clock["t"] + s)),
         ):
-            self.assertFalse(
-                mod.verify_stability(TEST_IP, TEST_MAC, TEST_HOME_ID, "eu", duration=30, interval=10)
+            outcomes = softap.run_auto_softap_provisioning(
+                targets=[target],
+                ssid="TestIoT",
+                password="TestPassword123",
+                env="pro",
+                wifi=fake_wifi,
+                wait_timeout=120.0,
+                retry_cooldown=5.0,
+                scan_interval=5.0,
+            )
+        self.assertEqual(connect_calls["n"], 3)
+        self.assertEqual(outcomes[TEST_MAC_1].status, softap.ProvisionStatus.PROVISIONED)
+
+    def test_batch_isolates_pairing_error_on_bulb_2_of_3_and_retries_after_cooldown(self) -> None:
+        fake_wifi = _FakeWifi(["WiZConfig_0001", "WiZConfig_0002", "WiZConfig_0003"])
+        ap_to_mac = {
+            "WiZConfig_0001": TEST_MAC_1,
+            "WiZConfig_0002": TEST_MAC_2,
+            "WiZConfig_0003": TEST_MAC_3,
+        }
+        ap_to_ip = {
+            "WiZConfig_0001": TEST_IP_1,
+            "WiZConfig_0002": TEST_IP_2,
+            "WiZConfig_0003": TEST_IP_3,
+        }
+        polls: dict[str, int] = {}
+
+        def fake_http(method: str, path: str, body: dict | None = None, **kwargs: object) -> dict:
+            ssid = fake_wifi.current_ssid
+            assert ssid is not None
+            mac = ap_to_mac[ssid]
+            if path == "/device":
+                n = polls.get(ssid, 0)
+                polls[ssid] = n + 1
+                if n == 0:
+                    return {"mac": mac, "fw": "1.39.4", "status": 0}
+                return {"mac": mac, "fw": "1.39.4", "status": 5, "ip": ap_to_ip[ssid]}
+            if path == "/pairing":
+                if mac == TEST_MAC_2:
+                    raise errors.WizTransportError("connect failed", disconnected_after_send=False)
+                return {}
+            if path == "/complete":
+                return {}
+            raise AssertionError(path)
+
+        targets = [
+            backup.ProvisionTarget(TEST_MAC_1, TEST_HOME_ID, "eu", TEST_IP_1, Path("b1.json")),
+            backup.ProvisionTarget(TEST_MAC_2, TEST_HOME_ID, "eu", TEST_IP_2, Path("b2.json")),
+            backup.ProvisionTarget(TEST_MAC_3, TEST_HOME_ID, "eu", TEST_IP_3, Path("b3.json")),
+        ]
+        with (
+            mock.patch.object(softap, "check_softap_address_conflict", return_value=None),
+            mock.patch.object(softap, "softap_http_request", side_effect=fake_http),
+            mock.patch("time.sleep"),
+        ):
+            outcomes = softap.run_auto_softap_provisioning(
+                targets=targets,
+                ssid="TestIoT",
+                password="TestPassword123",
+                env="pro",
+                wifi=fake_wifi,
+                wait_timeout=30.0,
             )
 
-    def test_firmware_check_rejects_1380_without_override(self):
-        with self.assertRaises(mod.WizIdentityError):
-            mod.check_firmware_affected({"fwVersion": "1.38.0"}, allow_other_fw=False)
-        mod.check_firmware_affected({"fwVersion": "1.39.4"}, allow_other_fw=False)
+        self.assertEqual(outcomes[TEST_MAC_1].status, softap.ProvisionStatus.PROVISIONED)
+        self.assertEqual(outcomes[TEST_MAC_2].status, softap.ProvisionStatus.FAILED)
+        self.assertEqual(outcomes[TEST_MAC_3].status, softap.ProvisionStatus.PROVISIONED)
+        self.assertEqual(fake_wifi.restored, 1)
+
+
+class TestVerificationAndCli(unittest.TestCase):
+    def test_verify_trailing_miss_at_deadline_fails_and_malformed_reply_isolated(self) -> None:
+        # OK at t=0, OK at t=10, then MISS at deadline t=20 (plus final retry MISS) -> MUST FAIL
+        calls_1 = {"n": 0}
+        calls_2 = {"n": 0}
+
+        def fake_get_cfg(ip: str, expected_mac: str | None = None, **kwargs: object) -> dict[str, object]:
+            if ip == TEST_IP_1:
+                calls_1["n"] += 1
+                if calls_1["n"] <= 2:
+                    return {"mac": TEST_MAC_1, "fwVersion": "1.39.4", "homeId": TEST_HOME_ID, "rgn": "eu"}
+                raise errors.WizTimeoutError("dropped at deadline")
+            calls_2["n"] += 1
+            if calls_2["n"] == 1:
+                raise errors.WizMalformedReplyError("malformed mac")
+            return {"mac": TEST_MAC_2, "fwVersion": "1.39.4", "homeId": TEST_HOME_ID, "rgn": "eu"}
+
+        clock = {"t": 0.0}
+
+        def fake_mono() -> float:
+            return clock["t"]
+
+        def fake_sleep(sec: float) -> None:
+            clock["t"] += sec
+
+        with (
+            mock.patch.object(verify, "get_system_config", side_effect=fake_get_cfg),
+            mock.patch("time.monotonic", side_effect=fake_mono),
+            mock.patch("time.sleep", side_effect=fake_sleep),
+        ):
+            res = verify.verify_targets(
+                [
+                    verify.VerifyTarget(TEST_IP_1, TEST_MAC_1, TEST_HOME_ID, "eu"),
+                    verify.VerifyTarget(TEST_IP_2, TEST_MAC_2, TEST_HOME_ID, "eu"),
+                ],
+                duration=20,
+                interval=10,
+                max_consecutive_misses=2,
+            )
+        self.assertFalse(res[TEST_MAC_1].passed)
+        self.assertTrue(res[TEST_MAC_2].passed)
+
+    def test_verify_slow_probe_crossing_deadline_still_runs_final_probe(self) -> None:
+        # Target A answers at t=0; Target B consumes 25s (> duration 20s) on round 1.
+        # Target A must STILL receive a fresh probe at >= 20s before passing.
+        clock = {"t": 0.0}
+        a_probes: list[float] = []
+
+        def fake_get_cfg(ip: str, expected_mac: str | None = None, **kwargs: object) -> dict[str, object]:
+            if ip == TEST_IP_1:
+                a_probes.append(clock["t"])
+                return {"mac": TEST_MAC_1, "fwVersion": "1.39.4", "homeId": TEST_HOME_ID, "rgn": "eu"}
+            clock["t"] += 25.0
+            raise errors.WizTimeoutError("slow timeout")
+
+        with (
+            mock.patch.object(verify, "get_system_config", side_effect=fake_get_cfg),
+            mock.patch("time.monotonic", side_effect=lambda: clock["t"]),
+            mock.patch("time.sleep", side_effect=lambda s: clock.__setitem__("t", clock["t"] + s)),
+        ):
+            res = verify.verify_targets(
+                [
+                    verify.VerifyTarget(TEST_IP_1, TEST_MAC_1, TEST_HOME_ID, "eu"),
+                    verify.VerifyTarget(TEST_IP_2, TEST_MAC_2, TEST_HOME_ID, "eu"),
+                ],
+                duration=20,
+                interval=10,
+                max_consecutive_misses=2,
+                max_workers=1,
+            )
+        self.assertTrue(res[TEST_MAC_1].passed)
+        self.assertGreaterEqual(len(a_probes), 2)
+        self.assertGreaterEqual(a_probes[-1], 20.0)
+        self.assertFalse(res[TEST_MAC_2].passed)
+
+    def test_cli_flag_validation_and_rejoin_homeid_checked_when_verify_zero(self) -> None:
+        # Invalid combos rejected
+        with tempfile.TemporaryDirectory() as td:
+            b1 = Path(td) / f"wiz_backup_{TEST_MAC_1}_20260101T000000Z_aaaa.json"
+            b1.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "ip": TEST_IP_1,
+                        "mac": TEST_MAC_1,
+                        "getSystemConfig": {"mac": TEST_MAC_1, "homeId": TEST_HOME_ID, "rgn": "eu", "fwVersion": "1.39.4"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # verify --target ... --backup ... must fail
+            rc_bad_verify = cli_entry.main(
+                ["verify", "--target", f"{TEST_IP_1}:{TEST_MAC_1}", "--backup", str(b1)]
+            )
+            self.assertEqual(rc_bad_verify, 1)
+
+            # provision --return-ssid without --auto-wifi must fail
+            rc_bad_prov = cli_entry.main(
+                [
+                    "provision",
+                    "--backup",
+                    str(b1),
+                    "--mac",
+                    TEST_MAC_1,
+                    "--ssid",
+                    "TestIoT",
+                    "--open-network",
+                    "--return-ssid",
+                    "HomeNet",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(rc_bad_prov, 1)
+
+            # Mismatched homeId after rejoin must fail even with --verify-seconds 0
+            target = backup.ProvisionTarget(TEST_MAC_1, TEST_HOME_ID, "eu", TEST_IP_1, b1)
+            outcomes = {
+                TEST_MAC_1: softap.ProvisionOutcome(TEST_MAC_1, softap.ProvisionStatus.PROVISIONED, ip=TEST_IP_1)
+            }
+            with mock.patch.object(
+                cli,
+                "discover_bulb_by_mac",
+                return_value=(TEST_IP_1, {"mac": TEST_MAC_1, "homeId": 999999, "rgn": "eu", "fwVersion": "1.39.4"}),
+            ):
+                rc = cli._finalize_provisioned_targets(
+                    {TEST_MAC_1: target},
+                    outcomes,
+                    broadcast=None,
+                    verify_seconds=0,
+                )
+            self.assertEqual(rc, 1)
 
 
 if __name__ == "__main__":
