@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import errno
+import ipaddress
 import json
+import selectors
 import socket
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -25,8 +27,10 @@ from .validation import (
     normalize_mac,
     validate_broadcast_ipv4,
     validate_home_id,
+    validate_local_cidr,
     validate_non_negative_finite,
     validate_positive_finite,
+    validate_region,
     validate_unicast_ipv4,
 )
 
@@ -54,6 +58,18 @@ _OFFLINE_ERRNOS = frozenset(
         errno.EADDRNOTAVAIL,
     }
 )
+
+
+@dataclass(frozen=True)
+class DiscoveredBulb:
+    """Online WiZ bulb discovered via LAN UDP broadcast or bounded CIDR sweep."""
+
+    ip: str
+    mac: str
+    fw_version: str
+    home_id: int | None
+    rgn: str | None
+    module_name: str
 
 
 @dataclass(frozen=True)
@@ -366,16 +382,286 @@ def backup_targets(
     return outcomes
 
 
+def scan_lan_bulbs(
+    cidr: str | None = None,
+    broadcast_addr: str | None = None,
+    timeout: float = 2.5,
+) -> dict[str, DiscoveredBulb]:
+    """
+    Discover online WiZ bulbs via UDP 38899 getSystemConfig.
+      - If `cidr` is given (e.g. '192.0.2.0/24'), sweeps all usable hosts (works across VLANs).
+      - Otherwise broadcasts to `broadcast_addr` (default '255.255.255.255' for same-subnet Wi-Fi).
+    """
+    validate_positive_finite(timeout, "timeout")
+    if cidr and broadcast_addr:
+        raise ValueError("Specify at most one of --cidr or --broadcast")
+
+    net: ipaddress.IPv4Network | None = validate_local_cidr(cidr) if cidr else None
+    bcast = validate_broadcast_ipv4(broadcast_addr) if broadcast_addr else "255.255.255.255"
+
+    payload = json.dumps({"method": "getSystemConfig", "params": {}}).encode("utf-8")
+    found: dict[str, DiscoveredBulb] = {}
+
+    def _drain_ready(sock: socket.socket) -> None:
+        while True:
+            try:
+                raw, (src_ip, src_port) = sock.recvfrom(MAX_UDP_BYTES)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if src_port != WIZ_UDP_PORT:
+                continue
+            try:
+                res = _parse_udp_rpc_reply(raw, "getSystemConfig", src_ip)
+                mac = parse_system_config_mac(res)
+                ip = validate_unicast_ipv4(src_ip)
+            except (WizError, ValueError):
+                continue
+            hid: int | None = None
+            try:
+                hid = validate_home_id(res.get("homeId"))
+            except ValueError:
+                hid = None
+            rgn: str | None = None
+            if res.get("rgn") is not None:
+                try:
+                    rgn = validate_region(res.get("rgn"))
+                except ValueError:
+                    rgn = None
+            found[mac] = DiscoveredBulb(
+                ip=ip,
+                mac=mac,
+                fw_version=str(res.get("fwVersion") or ""),
+                home_id=hid,
+                rgn=rgn,
+                module_name=str(res.get("moduleName") or ""),
+            )
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sel = selectors.DefaultSelector()
+    try:
+        sock.setblocking(False)
+        sel.register(sock, selectors.EVENT_READ)
+
+        if net is not None:
+            hosts = [str(h) for h in net.hosts()]
+            sent_any = False
+            last_err: OSError | None = None
+            for pass_num in range(2):
+                replied_ips = {b.ip for b in found.values()}
+                targets_pass = hosts if pass_num == 0 else [h for h in hosts if h not in replied_ips]
+                for idx, host_ip in enumerate(targets_pass):
+                    for attempt in range(3):
+                        try:
+                            sock.sendto(payload, (host_ip, WIZ_UDP_PORT))
+                            sent_any = True
+                            break
+                        except OSError as exc:
+                            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS) and attempt < 2:
+                                _drain_ready(sock)
+                                time.sleep(0.01)
+                                continue
+                            if exc.errno not in _OFFLINE_ERRNOS:
+                                last_err = exc
+                            break
+                    if idx % 32 == 31:
+                        _drain_ready(sock)
+                        time.sleep(0.005)
+                if pass_num == 0:
+                    pass_end = time.monotonic() + min(0.6, timeout * 0.3)
+                    while time.monotonic() < pass_end:
+                        if not sel.select(timeout=max(0.0, pass_end - time.monotonic())):
+                            break
+                        _drain_ready(sock)
+            if not sent_any and last_err is not None:
+                raise WizTransportError(f"UDP sweep on {net} failed: {last_err}") from last_err
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            for _ in range(2):
+                try:
+                    sock.sendto(payload, (bcast, WIZ_UDP_PORT))
+                except OSError as exc:
+                    raise WizTransportError(
+                        f"UDP broadcast to {bcast}:{WIZ_UDP_PORT} failed: {exc}"
+                    ) from exc
+                time.sleep(0.05)
+
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            events = sel.select(timeout=remaining)
+            if not events:
+                break
+            _drain_ready(sock)
+    finally:
+        sel.close()
+        sock.close()
+
+    return found
+
+
+def resolve_home_config(
+    *,
+    cidr: str | None = None,
+    broadcast_addr: str | None = None,
+    sample_ip: str | None = None,
+    reg_override: str | None = None,
+) -> tuple[int, str, int]:
+    """
+    Auto-detect (homeId, rgn, responder_count) from existing online WiZ bulb(s) on the LAN.
+    Requires complete, consistent responses across all discovered bulbs (never mixes homeId
+    from one bulb with rgn from another). Honors `reg_override` when explicitly supplied.
+    """
+    override_rgn = validate_region(reg_override) if reg_override is not None else None
+    if sample_ip:
+        cfg = get_system_config(validate_unicast_ipv4(sample_ip), timeout=2.0, retries=2)
+        hid = validate_home_id(cfg.get("homeId"))
+        if override_rgn is not None:
+            return hid, override_rgn, 1
+        raw_rgn = cfg.get("rgn")
+        if not raw_rgn:
+            raise WizMalformedReplyError(
+                f"Bulb at {sample_ip} did not report a region ('rgn'); pass --reg explicitly."
+            )
+        return hid, validate_region(raw_rgn), 1
+
+    bulbs = scan_lan_bulbs(cidr=cidr, broadcast_addr=broadcast_addr, timeout=2.5)
+    if not bulbs:
+        hint = (
+            "Pass --cidr <IOT_SUBNET> (e.g. 192.0.2.0/24) if your bulbs are on another VLAN, "
+            "or pass --home-id and --reg explicitly."
+        )
+        raise WizTimeoutError(f"No online WiZ bulbs found to auto-detect homeId/region. {hint}")
+
+    if override_rgn is not None:
+        complete_hids = {b.home_id for b in bulbs.values() if b.home_id is not None}
+        if len(complete_hids) != 1:
+            raise WizIdentityError(
+                f"Auto-detection found {len(complete_hids)} distinct homeId values across {len(bulbs)} bulbs; "
+                "pass --home-id explicitly to avoid ambiguity."
+            )
+        return next(iter(complete_hids)), override_rgn, len(bulbs)
+
+    # Require every bulb contributing to auto-detection to report a complete (homeId, rgn) pair
+    complete_pairs = {
+        (b.home_id, b.rgn)
+        for b in bulbs.values()
+        if b.home_id is not None and b.rgn is not None
+    }
+    all_hids = {b.home_id for b in bulbs.values() if b.home_id is not None}
+    all_rgns = {b.rgn for b in bulbs.values() if b.rgn is not None}
+    if not complete_pairs:
+        raise WizIdentityError(
+            "Online bulbs did not report a complete (homeId, rgn) pair; pass --home-id and --reg explicitly."
+        )
+    if len(complete_pairs) != 1 or len(all_hids) != 1 or len(all_rgns) != 1:
+        raise WizIdentityError(
+            f"Auto-detection found inconsistent homeId/region values across {len(bulbs)} bulbs; "
+            "pass --home-id and --reg explicitly to avoid ambiguity."
+        )
+    hid, rgn = next(iter(complete_pairs))
+    return hid, rgn, len(bulbs)
+
+
+def watch_and_backup_subnet(
+    backup_dir: Path,
+    *,
+    cidr: str | None = None,
+    broadcast_addr: str | None = None,
+    watch_seconds: float = 0.0,
+    scan_interval: float = 15.0,
+    allow_other_fw: bool = False,
+    allow_partial: bool = False,
+    max_workers: int = 8,
+) -> dict[str, BackupOutcome]:
+    """
+    Discover bulbs on a LAN/subnet and back up every matching bulb (1.39.x by default)
+    without requiring manual IP/MAC lists. Retains persistent per-bulb failures so
+    incomplete watches never report success.
+    """
+    validate_non_negative_finite(watch_seconds, "watch_seconds")
+    validate_positive_finite(scan_interval, "scan_interval")
+
+    saved: dict[str, BackupOutcome] = {}
+    failed: dict[str, BackupOutcome] = {}
+    start = time.monotonic()
+    deadline = start + watch_seconds
+    next_progress = start + 60.0
+    any_scan_ok = False
+    last_scan_err: WizError | None = None
+
+    def _backup_one(bulb: DiscoveredBulb) -> BackupOutcome:
+        try:
+            sys_cfg = get_system_config(bulb.ip, expected_mac=bulb.mac, timeout=1.5, retries=2)
+            path, _ = backup_bulb_config(bulb.ip, sys_cfg, backup_dir, allow_partial=allow_partial)
+            return BackupOutcome(mac=bulb.mac, ip=bulb.ip, path=path)
+        except (WizError, ValueError, OSError, RuntimeError) as exc:
+            return BackupOutcome(mac=bulb.mac, ip=bulb.ip, error=str(exc))
+
+    while True:
+        try:
+            bulbs = scan_lan_bulbs(cidr=cidr, broadcast_addr=broadcast_addr, timeout=2.5)
+            any_scan_ok = True
+        except WizError as exc:
+            last_scan_err = exc
+            print(f"[!] Transient subnet scan error: {exc}")
+            bulbs = {}
+
+        eligible = [
+            b
+            for b in bulbs.values()
+            if b.mac not in saved and (allow_other_fw or b.fw_version.startswith("1.39."))
+        ]
+        if eligible:
+            workers = max(1, min(max_workers, len(eligible)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for fut in as_completed([pool.submit(_backup_one, b) for b in eligible]):
+                    out = fut.result()
+                    if out.ok:
+                        saved[out.mac] = out
+                        failed.pop(out.mac, None)
+                        print(f"[+] Backed up {format_mac_label(out.mac)} ({out.ip}): {out.path}")
+                    else:
+                        failed[out.mac] = out
+                        print(f"[!] Backup attempt failed for {format_mac_label(out.mac)}: {out.error}")
+
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        if now >= next_progress:
+            print(
+                f"    watching subnet... ({int(now - start)}s/{int(watch_seconds)}s elapsed, "
+                f"{len(saved)} backed up, {len(failed)} pending retry)"
+            )
+            next_progress = now + 60.0
+        time.sleep(min(scan_interval, max(0.0, deadline - time.monotonic())))
+
+    if not any_scan_ok and last_scan_err is not None:
+        raise last_scan_err
+
+    combined: dict[str, BackupOutcome] = dict(saved)
+    for mac, fail_out in failed.items():
+        if mac not in combined:
+            combined[mac] = fail_out
+    return combined
+
+
 def discover_bulb_by_mac(
     expected_mac: str,
     candidate_ips: list[str],
     broadcast_addr: str | None = None,
+    cidr: str | None = None,
     timeout: float = 90.0,
 ) -> tuple[str, dict[str, Any]]:
-    """Find a bulb by exact MAC on the LAN using verified unicast first, optional broadcast second."""
+    """Find a bulb by exact MAC on the LAN using verified unicast first, CIDR/broadcast fallback second."""
     norm_mac = normalize_mac(expected_mac)
     validate_positive_finite(timeout, "timeout")
     valid_broadcast = validate_broadcast_ipv4(broadcast_addr) if broadcast_addr else None
+    if cidr:
+        validate_local_cidr(cidr)
 
     dedup_ips: list[str] = []
     for raw_ip in candidate_ips:
@@ -385,7 +671,6 @@ def discover_bulb_by_mac(
                 dedup_ips.append(valid)
 
     deadline = time.monotonic() + timeout
-    payload = json.dumps({"method": "getSystemConfig", "params": {}}).encode("utf-8")
     last_diag: str | None = None
 
     while time.monotonic() < deadline:
@@ -397,33 +682,19 @@ def discover_bulb_by_mac(
                 last_diag = str(exc)
                 continue
 
-        if valid_broadcast:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        if cidr or valid_broadcast:
             try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                sock.sendto(payload, (valid_broadcast, WIZ_UDP_PORT))
-                probe_end = min(deadline, time.monotonic() + 1.5)
-                while time.monotonic() < probe_end:
-                    remaining = probe_end - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    sock.settimeout(remaining)
-                    try:
-                        raw, (src_ip, src_port) = sock.recvfrom(MAX_UDP_BYTES)
-                    except socket.timeout:
-                        break
-                    if src_port != WIZ_UDP_PORT:
-                        continue
-                    try:
-                        res = _parse_udp_rpc_reply(raw, "getSystemConfig", src_ip)
-                        if parse_system_config_mac(res) == norm_mac:
-                            return src_ip, res
-                    except WizError:
-                        continue
-            except OSError as exc:
-                last_diag = f"broadcast probe to {valid_broadcast} failed: {exc}"
-            finally:
-                sock.close()
+                scanned = scan_lan_bulbs(
+                    cidr=cidr,
+                    broadcast_addr=valid_broadcast,
+                    timeout=min(2.0, max(0.5, deadline - time.monotonic())),
+                )
+                hit = scanned.get(norm_mac)
+                if hit is not None:
+                    cfg = get_system_config(hit.ip, expected_mac=norm_mac, timeout=1.5, retries=2)
+                    return hit.ip, cfg
+            except WizError as exc:
+                last_diag = str(exc)
 
         time.sleep(min(1.5, max(0.0, deadline - time.monotonic())))
 

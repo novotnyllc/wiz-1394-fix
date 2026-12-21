@@ -50,6 +50,21 @@ def validate_broadcast_ipv4(ip_str: str) -> str:
     return str(addr)
 
 
+def validate_local_cidr(cidr_str: str) -> ipaddress.IPv4Network:
+    """Validate a bounded local IPv4 CIDR (max /22, non-global, not the SoftAP subnet)."""
+    net = ipaddress.IPv4Network(cidr_str, strict=False)
+    if net.is_global or not net.is_private or net.is_multicast or net.is_loopback:
+        raise ValueError(f"CIDR must be a private/local IPv4 subnet, got {cidr_str!r}")
+    if net.prefixlen < 22:
+        raise ValueError(
+            f"CIDR prefix /{net.prefixlen} is too wide (maximum supported is /22 = 1022 hosts): {cidr_str!r}"
+        )
+    softap_net = ipaddress.IPv4Network("192.168.56.0/24")
+    if net.overlaps(softap_net):
+        raise ValueError(f"CIDR {cidr_str!r} overlaps the WiZ SoftAP subnet {softap_net}")
+    return net
+
+
 def validate_positive_finite(value: float, name: str) -> float:
     if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be a positive finite number, got {value!r}")

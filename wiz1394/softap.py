@@ -10,6 +10,7 @@ import sys
 import time
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from .backup import ProvisionTarget
@@ -70,6 +71,14 @@ class ProvisionOutcome:
             ip=ip if ip is not None else self.ip,
             error=error if error is not None else self.error,
         )
+
+
+@dataclass(frozen=True)
+class SweepResult:
+    """Aggregate result of an automatic SoftAP provisioning sweep."""
+
+    outcomes: dict[str, ProvisionOutcome]
+    sweep_error: str | None = None
 
 
 def check_softap_address_conflict() -> str | None:
@@ -419,7 +428,7 @@ def run_manual_softap_provisioning(
 
 
 def run_auto_softap_provisioning(
-    targets: list[ProvisionTarget],
+    targets: list[ProvisionTarget] | None,
     ssid: str,
     password: str,
     env: str,
@@ -430,38 +439,69 @@ def run_auto_softap_provisioning(
     scan_all_wizconfig: bool = False,
     scan_interval: float = 4.0,
     retry_cooldown: float = 15.0,
-) -> dict[str, ProvisionOutcome]:
+    open_pairing_home: tuple[int, str] | None = None,
+    max_count: int | None = None,
+    idle_timeout: float = 30.0,
+    allow_other_fw: bool = False,
+) -> SweepResult:
     """
-    Unified hands-free automatic SoftAP coordinator for 1 or N target bulbs.
-      - Scans for matching WiZConfig_XXXX APs, retrying transient scan failures.
-      - Uses expiring cooldowns rather than permanent blacklists for transient AP failures
-        or stale associations.
-      - Isolates per-bulb failures so one bulb's error never aborts or discards the rest.
+    Unified hands-free automatic SoftAP coordinator.
+      - Allowlist mode (`targets` supplied): provisions only the specified backed-up MACs.
+      - Open pairing mode (`open_pairing_home=(home_id, reg)`): provisions any 1.39.x bulb
+        currently broadcasting WiZConfig_XXXX (up to `max_count` committed bulbs, or until
+        `idle_timeout`s with zero unresolved APs remaining).
       - Restores LAN Wi-Fi in softap_session() on exit, error, or interrupt.
     """
-    if not targets:
-        raise ValueError("At least one target bulb is required")
+    if bool(targets) == (open_pairing_home is not None):
+        raise ValueError("Specify exactly one of `targets` or `open_pairing_home`")
     validate_positive_finite(wait_timeout, "wait_timeout")
     validate_positive_finite(join_timeout, "join_timeout")
+    validate_positive_finite(idle_timeout, "idle_timeout")
+    if max_count is not None and max_count <= 0:
+        raise ValueError(f"max_count must be > 0, got {max_count}")
+
     conflict = check_softap_address_conflict()
     if conflict:
         raise WizTransportError(conflict)
 
-    pending: dict[str, ProvisionTarget] = {t.mac: t for t in targets}
+    open_mode = open_pairing_home is not None
+    pending: dict[str, ProvisionTarget] = {t.mac: t for t in (targets or [])}
     outcomes: dict[str, ProvisionOutcome] = {}
     cooldown_until: dict[str, float] = {}
+    resolved_ssids: set[str] = set()  # SSIDs confirmed completed or skipped non-1.39
     seen_candidate_ssids: set[str] = set()
     consecutive_scan_errors = 0
+    sweep_error: str | None = None
+    last_activity: float | None = None
+    last_unresolved_ssids: list[str] = []
 
     deadline = time.monotonic() + wait_timeout
-    print(
-        f"\n[*] Auto-Wi-Fi: waiting up to {int(wait_timeout)}s for {len(pending)} bulb(s) "
-        f"on {wifi.interface}..."
-    )
+    if open_mode:
+        count_note = f"up to {max_count} bulb(s)" if max_count else f"all pairing 1.39.x bulbs (idle stop {int(idle_timeout)}s)"
+        print(f"\n[*] Auto-Wi-Fi (--any-pairing): scanning for {count_note} on {wifi.interface}...")
+    else:
+        print(
+            f"\n[*] Auto-Wi-Fi: waiting up to {int(wait_timeout)}s for {len(pending)} bulb(s) "
+            f"on {wifi.interface}..."
+        )
+
+    def _committed_count() -> int:
+        return sum(
+            1
+            for o in outcomes.values()
+            if o.status in (ProvisionStatus.PROVISIONED, ProvisionStatus.COMMIT_UNCONFIRMED)
+        )
+
+    def _done() -> bool:
+        if not open_mode:
+            return not pending
+        if max_count is not None and _committed_count() >= max_count:
+            return True
+        return False
 
     try:
         with wifi.softap_session():
-            while pending and time.monotonic() < deadline:
+            while not _done() and time.monotonic() < deadline:
                 try:
                     scanned = wifi.scan_wizconfig_ssids()
                     consecutive_scan_errors = 0
@@ -469,12 +509,13 @@ def run_auto_softap_provisioning(
                     consecutive_scan_errors += 1
                     print(f"[!] Transient Wi-Fi scan error ({consecutive_scan_errors}/5): {exc}")
                     if consecutive_scan_errors >= 5:
+                        sweep_error = f"Aborted after 5 consecutive Wi-Fi scan failures: {exc}"
                         for mac, target in list(pending.items()):
                             outcomes[mac] = ProvisionOutcome(
                                 mac=mac,
                                 status=ProvisionStatus.FAILED,
                                 ip=target.ip,
-                                error=f"Repeated Wi-Fi scan failures: {exc}",
+                                error=sweep_error,
                             )
                             del pending[mac]
                         break
@@ -482,13 +523,23 @@ def run_auto_softap_provisioning(
                     continue
 
                 now = time.monotonic()
-                matching = filter_candidate_wizconfig_ssids(
-                    scanned, list(pending.keys()), include_all_wizconfig=scan_all_wizconfig
-                )
+                if open_mode:
+                    matching = filter_candidate_wizconfig_ssids(scanned, [], include_all_wizconfig=True)
+                    unresolved = [s for s in matching if s not in resolved_ssids]
+                    last_unresolved_ssids = unresolved
+                    candidates = [s for s in unresolved if cooldown_until.get(s, 0.0) <= now]
+                else:
+                    matching = filter_candidate_wizconfig_ssids(
+                        scanned, list(pending.keys()), include_all_wizconfig=scan_all_wizconfig
+                    )
+                    candidates = [s for s in matching if cooldown_until.get(s, 0.0) <= now]
                 seen_candidate_ssids.update(matching)
-                candidates = [s for s in matching if cooldown_until.get(s, 0.0) <= now]
 
                 if not candidates:
+                    if open_mode and not last_unresolved_ssids:
+                        if last_activity is not None and (now - last_activity) >= idle_timeout:
+                            print(f"[*] No unresolved WiZConfig_XXXX APs seen for {int(idle_timeout)}s; finishing sweep.")
+                            break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
@@ -497,10 +548,14 @@ def run_auto_softap_provisioning(
 
                 for cand_ssid in candidates:
                     remaining = deadline - time.monotonic()
-                    if not pending or remaining <= 0:
+                    if _done() or remaining <= 0:
                         break
 
-                    print(f"\n[*] Joining SoftAP '{cand_ssid}' ({len(pending)} remaining)...")
+                    status_hint = (
+                        f"{_committed_count()} provisioned" if open_mode else f"{len(pending)} remaining"
+                    )
+                    print(f"\n[*] Joining SoftAP '{cand_ssid}' ({status_hint})...")
+                    last_activity = time.monotonic()
                     try:
                         wifi.connect_softap(cand_ssid, dhcp_timeout=min(25.0, max(5.0, remaining)))
                         seen_mac, dev_info = _wait_softap_device(
@@ -508,21 +563,49 @@ def run_auto_softap_provisioning(
                         )
                     except WizError as exc:
                         cooldown_until[cand_ssid] = time.monotonic() + retry_cooldown
+                        last_activity = time.monotonic()
                         print(
                             f"[!] Could not reach '{cand_ssid}' ({exc}); "
                             f"cooling down {int(retry_cooldown)}s before retry."
                         )
                         continue
 
-                    if seen_mac not in pending:
-                        cooldown_until[cand_ssid] = time.monotonic() + retry_cooldown
-                        print(
-                            f"[*] '{cand_ssid}' answered as non-pending {format_mac_label(seen_mac)}; "
-                            f"cooling down {int(retry_cooldown)}s."
+                    if open_mode:
+                        if seen_mac in outcomes:
+                            resolved_ssids.add(cand_ssid)
+                            cooldown_until[cand_ssid] = time.monotonic() + retry_cooldown
+                            print(
+                                f"[*] '{cand_ssid}' answered as already-processed "
+                                f"{format_mac_label(seen_mac)}; skipping."
+                            )
+                            continue
+                        fw = str(dev_info.get("fw") or "")
+                        if not allow_other_fw and not fw.startswith("1.39."):
+                            resolved_ssids.add(cand_ssid)
+                            print(
+                                f"[*] Skipping '{cand_ssid}' ({format_mac_label(seen_mac)}): "
+                                f"firmware is {fw!r}, not 1.39.x (pass --allow-other-fw to include)."
+                            )
+                            continue
+                        assert open_pairing_home is not None
+                        home_id, reg = open_pairing_home
+                        target = ProvisionTarget(
+                            mac=seen_mac,
+                            home_id=home_id,
+                            reg=reg,
+                            ip=None,
+                            backup_path=Path("<auto>"),
                         )
-                        continue
+                    else:
+                        if seen_mac not in pending:
+                            cooldown_until[cand_ssid] = time.monotonic() + retry_cooldown
+                            print(
+                                f"[*] '{cand_ssid}' answered as non-pending {format_mac_label(seen_mac)}; "
+                                f"cooling down {int(retry_cooldown)}s."
+                            )
+                            continue
+                        target = pending[seen_mac]
 
-                    target = pending[seen_mac]
                     try:
                         item_join_budget = min(join_timeout, max(15.0, deadline - time.monotonic()))
                         outcome = provision_connected_softap(
@@ -537,10 +620,18 @@ def run_auto_softap_provisioning(
                             softap_ssid=cand_ssid,
                         )
                         outcomes[target.mac] = outcome
-                        del pending[target.mac]
+                        resolved_ssids.add(cand_ssid)
+                        last_activity = time.monotonic()
+                        if not open_mode:
+                            del pending[target.mac]
+                        progress = (
+                            f"{_committed_count()} provisioned"
+                            if open_mode
+                            else f"{len(outcomes)}/{len(targets or [])} done"
+                        )
                         print(
                             f"[+] Finished {format_mac_label(target.mac)} "
-                            f"({outcome.status.value}, {len(outcomes)}/{len(targets)} done)."
+                            f"({outcome.status.value}, {progress})."
                         )
                     except WizError as exc:
                         outcomes[target.mac] = ProvisionOutcome(
@@ -549,7 +640,10 @@ def run_auto_softap_provisioning(
                             ip=target.ip,
                             error=str(exc),
                         )
-                        del pending[target.mac]
+                        resolved_ssids.add(cand_ssid)
+                        last_activity = time.monotonic()
+                        if not open_mode:
+                            del pending[target.mac]
                         print(f"[!] Failed {format_mac_label(target.mac)}: {exc}")
     except WizError:
         if outcomes:
@@ -566,6 +660,15 @@ def run_auto_softap_provisioning(
                 )
         raise
 
+    if open_mode and sweep_error is None:
+        if max_count is not None and _committed_count() < max_count:
+            sweep_error = f"Requested --count {max_count}, but only {_committed_count()} bulb(s) committed before timeout"
+        elif last_unresolved_ssids and time.monotonic() >= deadline:
+            sweep_error = (
+                f"Wait timeout ({int(wait_timeout)}s) expired with {len(last_unresolved_ssids)} "
+                "unresolved WiZConfig_XXXX AP(s) still visible"
+            )
+
     for mac, target in pending.items():
         status = ProvisionStatus.NOT_ATTEMPTED if seen_candidate_ssids else ProvisionStatus.NOT_FOUND
         reason = (
@@ -575,4 +678,4 @@ def run_auto_softap_provisioning(
         )
         outcomes[mac] = ProvisionOutcome(mac=mac, status=status, ip=target.ip, error=reason)
 
-    return outcomes
+    return SweepResult(outcomes=outcomes, sweep_error=sweep_error)

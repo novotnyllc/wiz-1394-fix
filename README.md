@@ -88,71 +88,57 @@ Once one or more bulbs are in pairing mode (`WiZConfig_XXXX`), you can either re
 
 ### Using `wiz_fix_1394.py`
 
-Clone the repository (the entrypoint [`wiz_fix_1394.py`](./wiz_fix_1394.py) imports the companion pure-stdlib [`wiz1394/`](./wiz1394) package; no third-party packages required, Python 3.10+). Supports both single-bulb and hands-free multi-bulb batch workflows with `--auto-wifi` on **macOS** (stock CoreWLAN + `networksetup`) and **Linux** (`nmcli`).
+Clone the repository (the entrypoint [`wiz_fix_1394.py`](./wiz_fix_1394.py) imports the companion pure-stdlib [`wiz1394/`](./wiz1394) package; no third-party packages required, Python 3.10+). Supports automatic subnet discovery and hands-free `--auto-wifi` switching on **macOS** (stock CoreWLAN + `networksetup`) and **Linux** (`nmcli`) — **no manual IP addresses, MAC addresses, or `homeId` lookups needed.**
 
-#### Hands-Free Batch Workflow (Multiple Bulbs)
+#### Fastest Workflow: Flip Bulbs Into Pairing Mode & Run One Command
 
-1. **Back up all target bulbs concurrently** (polls in parallel and catches each bulb as it wakes from its 60-minute sleep):
+1. **Put the affected bulb(s) or wall switch into pairing mode** (power-cycle 3–5× — no need to delete them from the WiZ app, so rooms, names, fades, and accessories re-sync automatically from WiZ Cloud).
+
+2. **Run `--any-pairing` batch recovery** (automatically detects your `homeId` and region from any other online WiZ bulb on your network, checks each pairing bulb is on `1.39.x`, switches Wi-Fi to each `WiZConfig_XXXX` AP in turn, restores your home Wi-Fi, and verifies all fixed bulbs in one shared 300-second window):
    ```sh
-   python3 wiz_fix_1394.py backup \
-     --backup-dir ./backups \
-     --target 192.0.2.41:444f8e000001 \
-     --target 192.0.2.42:444f8e000002
-   ```
-
-2. **Put those bulbs into pairing mode** (power-cycle the bulb or wall switch 3–5× — no need to delete them from the WiZ app, so rooms/fades/accessories re-sync automatically; or delete only specific bulbs in the app if you want to leave sibling bulbs untouched).
-
-3. **Dry-run first, then run the hands-free batch provisioner** (use `--password-file` or `read -rs` so the passphrase is never saved to shell history):
-   ```sh
-   printf 'IoT Wi-Fi passphrase: '; IFS= read -rs WIZ_WIFI_PW; echo
-   export WIZ_WIFI_PW
-
-   # Validate backups, credentials, SoftAP preflight, and Wi-Fi scan/return profile first:
+   # Flat home Wi-Fi (same subnet):
    python3 wiz_fix_1394.py batch \
-     --backup-dir ./backups \
+     --any-pairing \
      --ssid "Your-IoT-2.4G" \
-     --return-ssid "YourHomeWiFi" \
-     --password-env WIZ_WIFI_PW \
-     --dry-run
+     --return-ssid "YourHomeWiFi"
 
-   # Run hands-free batch provisioning:
+   # Separate IoT VLAN (pass your IoT subnet CIDR):
    python3 wiz_fix_1394.py batch \
-     --backup-dir ./backups \
+     --any-pairing \
+     --cidr 192.0.2.0/24 \
      --ssid "Your-IoT-2.4G" \
-     --return-ssid "YourHomeWiFi" \
-     --password-env WIZ_WIFI_PW \
-     --ack-open-ap
-
-   unset WIZ_WIFI_PW
+     --return-ssid "YourHomeWiFi"
    ```
-   *(On macOS, `--return-ssid` is required whenever macOS redacts the active SSID. On Linux, the active NetworkManager connection UUID is captured automatically, or pass `--return-ssid <NM_PROFILE_NAME>`. You can also pass `--password-file /path/to/single_line_pw.txt`, `--open-network`, or `--wifi-interface en0`.)*
+   - When run interactively, it prompts securely for your IoT Wi-Fi passphrase (hidden input, never stored in shell history). For unattended/scripted runs, pass `--password-file /path/to/pw.txt` or `--password-env WIZ_WIFI_PW` (using `printf 'Passphrase: '; IFS= read -rs WIZ_WIFI_PW; echo; export WIZ_WIFI_PW`) plus `--ack-open-ap`.
+   - Add `--dry-run` first to verify Wi-Fi scanning, `homeId`/`rgn` auto-detection, credentials, and SoftAP preflight without switching Wi-Fi.
+   - Optional guardrails: `--count N` (stop after exactly `N` bulbs), `--idle-timeout 30` (stop after 30s with no new `WiZConfig_*` APs), `--home-from <BULB_IP>` (read `homeId`/`rgn` from one specific bulb), or `--home-id <ID> --reg <RGN>`.
 
-   What `batch` does automatically:
-   - Scans for `WiZConfig_XXXX` APs whose 4-hex suffix is near one of your backed-up target MACs (avoiding unrelated neighbor bulbs).
-   - Joins each ready `WiZConfig_XXXX` AP in turn, verifies exact station `mac` via `GET http://192.168.56.1/device`, submits `/pairing`, waits for `status == 5` (auto-rejoining if the OS bounces off the no-internet AP), captures its new LAN IP, and sends `POST /complete` (`pairInfo → [0, 0]`).
-   - Restores your home Wi-Fi when the SoftAP sweep ends (including on errors or `Ctrl-C`, and exits non-zero with manual recovery instructions if restoration cannot be verified).
-   - Verifies post-rejoin identity (`mac`, `homeId`, `rgn`) and polls **all** provisioned bulbs concurrently in one shared 300-second stability window.
+#### Strict Allowlist Workflow (Auto-Discover & Back Up First)
 
-#### Single-Bulb Workflow (Manual or `--auto-wifi`)
+If you want to back up every `1.39.x` bulb first and restrict `batch` strictly to those exact MACs:
 
 ```sh
-# 1. Back up one bulb (waits automatically for wakeup)
-python3 wiz_fix_1394.py backup --ip 192.0.2.41 --mac 444f8e000001
+# 1. See all currently online WiZ bulbs on your network (2 seconds, zero manual IPs):
+python3 wiz_fix_1394.py discover --cidr 192.0.2.0/24   # or omit --cidr on flat Wi-Fi
 
-# 2. Put the bulb into pairing mode, then re-provision (add --auto-wifi --return-ssid "YourHomeWiFi" to switch Wi-Fi automatically)
-python3 wiz_fix_1394.py provision \
-  --backup wiz_backup_444f8e000001_....json \
-  --mac 444f8e000001 \
+# 2. Auto-backup all 1.39.x bulbs (add --watch 3900 to catch sleeping bulbs over a 65m cycle):
+python3 wiz_fix_1394.py backup --cidr 192.0.2.0/24 --backup-dir ./backups --watch 3900
+
+# 3. Put those bulbs into pairing mode (3-5x power cycle), then provision ONLY backed-up MACs:
+python3 wiz_fix_1394.py batch \
+  --backup-dir ./backups \
+  --cidr 192.0.2.0/24 \
   --ssid "Your-IoT-2.4G" \
-  --auto-wifi \
   --return-ssid "YourHomeWiFi"
 
-# 3. Standalone stability check (single or multiple --target / --backups)
-python3 wiz_fix_1394.py verify --ip 192.0.2.41 --mac 444f8e000001 --duration 300
+# 4. Standalone verification of all backed-up bulbs (or all online 1.39.x bulbs on a CIDR):
+python3 wiz_fix_1394.py verify --backup-dir ./backups --duration 300
 ```
 
+*(Single-bulb `provision --backup ... --mac ...` and explicit `backup --ip ... --mac ...` / `--target IP:MAC` also remain supported. On macOS, `--return-ssid` is required when macOS redacts the active SSID; on Linux, the active NetworkManager connection UUID is captured automatically.)*
+
 ### Security & Privacy Notes
-- **SoftAP obfuscation vs. confidentiality:** WiZ's `WiZConfig_XXXX` SoftAP is an open Wi-Fi network and its `/pairing` AES key is derived from a public intermediate certificate (`Let's Encrypt Authority X3`, issued by `DST Root CA X3`) with the offsets and IV sent in plaintext. Anyone within 2.4 GHz radio range sniffing SoftAP traffic can recover the submitted Wi-Fi passphrase. Use an isolated IoT SSID with replaceable credentials whenever possible.
+- **SoftAP obfuscation vs. confidentiality:** WiZ's `WiZConfig_XXXX` SoftAP is an open Wi-Fi network and its `/pairing` AES key is derived from a public intermediate certificate (`Let's Encrypt Authority X3`, issued by `DST Root CA X3`) with the offsets and IV sent in plaintext. Anyone within 2.4 GHz radio range sniffing SoftAP traffic — or operating a rogue `WiZConfig_XXXX` AP — can recover the submitted Wi-Fi passphrase. Use an isolated IoT SSID with replaceable credentials whenever possible, and prefer `--backup-dir` (strict MAC allowlist) over `--any-pairing` in dense multi-unit buildings.
 - **Home Wi-Fi credentials:** `--auto-wifi` never reads or passes your home Wi-Fi passphrase; it reconnects using your existing saved OS profile (macOS preferred networks / Linux NetworkManager).
 - **Redacting logs:** Never share backup JSON files or unredacted terminal logs containing your real `homeId`, MAC addresses, SSIDs, or LAN IPs publicly.
 
