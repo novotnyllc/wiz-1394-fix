@@ -2051,8 +2051,9 @@ class TestVerificationAndCli(unittest.TestCase):
             os.chmod(env_copy, 0o600)
             parsed = cli.load_dotenv_file(env_copy)
             self.assertEqual(parsed["WIZ_WIFI_SSID"], "Your-IoT-2.4G")
-            self.assertEqual(parsed["WIZ_CIDR"], "192.0.2.0/24")
-            self.assertEqual(parsed["WIZ_ACK_OPEN_AP"], "1")
+            self.assertEqual(parsed["WIZ_RETURN_SSID"], "YourHomeWiFi")
+            self.assertNotIn("WIZ_ACK_OPEN_AP", parsed)
+            self.assertNotIn("WIZ_CIDR", parsed)
 
             # 2. Quoting rules: single quotes preserve $, \, #; double quotes unescape \" and \\
             custom_env = Path(td) / "custom.env"

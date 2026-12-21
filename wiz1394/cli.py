@@ -1193,9 +1193,9 @@ def _finalize_provisioned_targets(
                 final[mac] = cur.with_update(status=ProvisionStatus.PROVISIONED, error=None)
 
     print(
-        "\n[*] Note: roomId, fade settings, and paired accessories are MQTT-only setters.\n"
-        "    Power-cycled bulbs re-sync automatically from WiZ Cloud on syncInit; bulbs\n"
-        "    deleted from the app need room/fade/accessory assignment in the WiZ app."
+        "\n[*] Note: roomId, fade settings, WiZclick, and paired accessories are managed via WiZ Cloud.\n"
+        "    Once the bulb has WAN access to WiZ Cloud, check its room, fades, and accessories in\n"
+        "    the WiZ app; some settings may need to be reapplied."
     )
 
     if sweep_error:
