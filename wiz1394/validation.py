@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import re
 from typing import Any
 
 MAX_SSID_BYTES = 32
 MAX_WPA_PASSPHRASE_BYTES = 63
 MIN_WPA_PASSPHRASE_BYTES = 8
 MAX_HOME_ID = 0x7FFFFFFF  # cJSON valueint is signed 32-bit
+_AFFECTED_FW_RE = re.compile(r"^1\.39\.\d+(?:[.-][0-9A-Za-z._-]+)?$")
+
+
+def is_affected_fw_version(fw: Any) -> bool:
+    """Return True only for concrete 1.39.<patch> firmware versions (rejects '1.39.' or empty)."""
+    return isinstance(fw, str) and bool(_AFFECTED_FW_RE.match(fw.strip()))
 
 
 def normalize_mac(mac: str) -> str:

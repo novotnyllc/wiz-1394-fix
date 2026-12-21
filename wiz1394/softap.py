@@ -26,6 +26,7 @@ from .errors import (
 )
 from .validation import (
     format_mac_label,
+    is_affected_fw_version,
     normalize_mac,
     validate_positive_finite,
     validate_unicast_ipv4,
@@ -282,16 +283,23 @@ def provision_connected_softap(
     join_timeout: float = 120.0,
     wifi: WifiController | None = None,
     softap_ssid: str | None = None,
+    allow_other_fw: bool = False,
 ) -> ProvisionOutcome:
     """
     Submit /pairing, wait for status==5 (verifying exact station MAC on every poll),
     and commit via /complete on an already-connected SoftAP.
     """
     _verify_softap_device_info(dev_info, target.mac)
+    fw = str(dev_info.get("fw") or "")
+    if not allow_other_fw and not is_affected_fw_version(fw):
+        raise WizIdentityError(
+            f"SoftAP bulb {format_mac_label(target.mac)} reports firmware {fw!r}, not 1.39.x "
+            "(only 1.39.x is affected; pass --allow-other-fw to override)."
+        )
     initial_status = dev_info.get("status")
     print(
         f"[+] Verified SoftAP target {format_mac_label(target.mac)} "
-        f"(fw={dev_info.get('fw')}, initial_status={initial_status})."
+        f"(fw={fw}, initial_status={initial_status})."
     )
 
     payload = build_softap_pairing_payload(
@@ -402,6 +410,7 @@ def run_manual_softap_provisioning(
     open_network: bool = False,
     wait_timeout: float = 180.0,
     join_timeout: float = 120.0,
+    allow_other_fw: bool = False,
 ) -> ProvisionOutcome:
     """Manual Wi-Fi switching flow for a single target bulb."""
     validate_positive_finite(wait_timeout, "wait_timeout")
@@ -425,6 +434,7 @@ def run_manual_softap_provisioning(
         env=env,
         open_network=open_network,
         join_timeout=join_timeout,
+        allow_other_fw=allow_other_fw,
     )
 
 
@@ -582,7 +592,7 @@ def run_auto_softap_provisioning(
                             )
                             continue
                         fw = str(dev_info.get("fw") or "")
-                        if not allow_other_fw and not fw.startswith("1.39."):
+                        if not allow_other_fw and not is_affected_fw_version(fw):
                             resolved_ssids.add(cand_ssid)
                             skipped[seen_mac] = f"firmware {fw!r} (not affected; only 1.39.x needs this fix)"
                             print(
@@ -609,6 +619,15 @@ def run_auto_softap_provisioning(
                                 f"cooling down {int(retry_cooldown)}s."
                             )
                             continue
+                        fw = str(dev_info.get("fw") or "")
+                        if not allow_other_fw and not is_affected_fw_version(fw):
+                            skipped[seen_mac] = f"firmware {fw!r} (not affected; only 1.39.x needs this fix)"
+                            del pending[seen_mac]
+                            print(
+                                f"[*] Skipping target {format_mac_label(seen_mac)}: "
+                                f"firmware is {fw!r}, not 1.39.x (pass --allow-other-fw to include)."
+                            )
+                            continue
                         target = pending[seen_mac]
 
                     try:
@@ -623,6 +642,7 @@ def run_auto_softap_provisioning(
                             join_timeout=item_join_budget,
                             wifi=wifi,
                             softap_ssid=cand_ssid,
+                            allow_other_fw=allow_other_fw,
                         )
                         outcomes[target.mac] = outcome
                         resolved_ssids.add(cand_ssid)
@@ -666,12 +686,13 @@ def run_auto_softap_provisioning(
         raise
 
     if open_mode and sweep_error is None:
+        never_resolved = sorted(seen_candidate_ssids - resolved_ssids)
         if max_count is not None and _committed_count() < max_count:
             sweep_error = f"Requested --count {max_count}, but only {_committed_count()} bulb(s) committed before timeout"
-        elif last_unresolved_ssids and time.monotonic() >= deadline:
+        elif max_count is None and never_resolved:
             sweep_error = (
-                f"Wait timeout ({int(wait_timeout)}s) expired with {len(last_unresolved_ssids)} "
-                "unresolved WiZConfig_XXXX AP(s) still visible"
+                f"Sweep ended with {len(never_resolved)} unresolved WiZConfig_XXXX AP(s) "
+                f"that could not be provisioned: {', '.join(never_resolved)}"
             )
 
     for mac, target in pending.items():

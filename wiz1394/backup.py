@@ -142,8 +142,11 @@ def load_backup_record(backup_path: Path, expected_mac: str | None = None) -> Ba
 
     home_id = validate_home_id(sys_cfg.get("homeId"))
     reg: str | None = None
-    if sys_cfg.get("rgn") is not None:
-        reg = validate_region(sys_cfg["rgn"])
+    raw_rgn = sys_cfg.get("rgn")
+    if raw_rgn is not None and raw_rgn != "":
+        reg = validate_region(raw_rgn)
+    elif data.get("reg_override") is not None:
+        reg = validate_region(data["reg_override"])
 
     fw_raw = sys_cfg.get("fwVersion")
     fw_version = str(fw_raw) if isinstance(fw_raw, str) and fw_raw else None

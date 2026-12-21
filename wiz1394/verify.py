@@ -6,7 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
-from .errors import WizError, WizIdentityError
+from .errors import WizError, WizIdentityError, WizTimeoutError
 from .udp import get_system_config
 from .validation import format_mac_label, normalize_mac, validate_unicast_ipv4
 
@@ -29,6 +29,7 @@ class VerifyResult:
     max_rtt_ms: float
     last_ok_elapsed: float | None = None
     error: str | None = None
+    failure_kind: str | None = None  # "connectivity", "identity", or "other"
 
 
 @dataclass
@@ -36,9 +37,11 @@ class _ProbeState:
     ok: int = 0
     misses: int = 0
     consecutive_misses: int = 0
+    consecutive_timeout_misses: int = 0
     max_rtt_ms: float = 0.0
     last_ok_elapsed: float | None = None
     failed_reason: str | None = None
+    failure_kind: str | None = None
 
 
 def verify_rejoin_identity(
@@ -137,6 +140,7 @@ def verify_targets(
             if exc is None and cfg is not None:
                 st.ok += 1
                 st.consecutive_misses = 0
+                st.consecutive_timeout_misses = 0
                 st.max_rtt_ms = max(st.max_rtt_ms, rtt_ms)
                 st.last_ok_elapsed = elapsed
                 print(
@@ -145,13 +149,31 @@ def verify_targets(
                 )
             elif isinstance(exc, WizIdentityError):
                 st.failed_reason = str(exc)
+                st.failure_kind = "identity"
                 print(f"    +{int(elapsed):3d}s [{format_mac_label(mac)}] FAIL ({exc})")
+            elif isinstance(exc, WizTimeoutError):
+                st.misses += 1
+                st.consecutive_misses += 1
+                st.consecutive_timeout_misses += 1
+                print(f"    +{int(elapsed):3d}s [{format_mac_label(mac)}] MISS ({exc})")
+                if st.consecutive_misses >= max_consecutive_misses:
+                    if st.consecutive_timeout_misses >= max_consecutive_misses:
+                        st.failed_reason = f"{st.consecutive_misses} consecutive misses"
+                        st.failure_kind = "connectivity"
+                    else:
+                        st.failed_reason = f"{st.consecutive_misses} consecutive errors/misses (last: {exc})"
+                        st.failure_kind = "other"
+                    print(
+                        f"    +{int(elapsed):3d}s [{format_mac_label(mac)}] FAIL ({st.failed_reason})"
+                    )
             else:
                 st.misses += 1
                 st.consecutive_misses += 1
-                print(f"    +{int(elapsed):3d}s [{format_mac_label(mac)}] MISS ({exc})")
+                st.consecutive_timeout_misses = 0
+                print(f"    +{int(elapsed):3d}s [{format_mac_label(mac)}] ERR  ({exc})")
                 if st.consecutive_misses >= max_consecutive_misses:
-                    st.failed_reason = f"{st.consecutive_misses} consecutive misses"
+                    st.failed_reason = f"{st.consecutive_misses} consecutive non-timeout errors (last: {exc})"
+                    st.failure_kind = "other"
                     print(
                         f"    +{int(elapsed):3d}s [{format_mac_label(mac)}] FAIL ({st.failed_reason})"
                     )
@@ -201,13 +223,25 @@ def verify_targets(
     for mac, target in validated.items():
         st = states[mac]
         err = st.failed_reason
+        kind = st.failure_kind
         if err is None:
             if st.ok == 0:
                 err = "No successful probes"
+                kind = (
+                    "connectivity"
+                    if st.consecutive_timeout_misses >= st.consecutive_misses and st.consecutive_timeout_misses > 0
+                    else "other"
+                )
             elif st.last_ok_elapsed is None or st.last_ok_elapsed < duration:
                 err = f"No confirmed probe at or after {duration}s window"
+                kind = "other"
             elif st.consecutive_misses > 0:
                 err = "Final stability probe missed"
+                kind = (
+                    "connectivity"
+                    if st.consecutive_timeout_misses >= st.consecutive_misses
+                    else "other"
+                )
         passed = err is None
         results[mac] = VerifyResult(
             mac=mac,
@@ -218,6 +252,7 @@ def verify_targets(
             max_rtt_ms=st.max_rtt_ms,
             last_ok_elapsed=st.last_ok_elapsed,
             error=err,
+            failure_kind=kind,
         )
         verdict = "PASSED" if passed else f"FAILED ({err})"
         print(

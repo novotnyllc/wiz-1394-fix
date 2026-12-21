@@ -109,8 +109,8 @@ python3 wiz_fix_1394.py fix --mac 444f8e000001 --cidr 192.0.2.0/24 --ssid "Your-
 ```
 - **Automatic skipping of healthy bulbs:**
   - Non-`1.39.x` bulbs (such as `1.38.0`) are always skipped unless `--allow-other-fw` is passed.
-  - `fix --ip <IP>`: if the bulb is already online, monitors it for 150s first (past both the ~44s and ~123s drop windows) and **skips it automatically if it stays online** (pass `--force` to bypass).
-  - `backup --cidr <SUBNET> --watch 3900`: monitors `1.39.x` bulbs already online at startup and **skips any that stay online for 150s**, saving backups only for bulbs that drop or wake from 60-minute sleep (pass `--include-healthy` to back up all `1.39.x` bulbs).
+  - `fix --ip <IP>`: monitors the bulb for 150s first (past both the ~44s and ~123s drop windows) and **skips it automatically if it stays online** (pass `--force` or `--check-seconds 0` to bypass).
+  - `backup --cidr <SUBNET> --watch 3900`: monitors discovered `1.39.x` bulbs and **skips any that stay continuously online for 150s**, saving backups for bulbs that drop offline (pass `--include-healthy` to back up all `1.39.x` bulbs).
   - `discover --cidr <SUBNET> --check`: tests all currently online `1.39.x` bulbs for 150s to show which ones are healthy vs dropping.
 - *(Why not by WiZ light name? WiZ bulbs do not store or expose their app display name over local UDP `38899` — names live only in WiZ Cloud / Home Assistant.)*
 - When run interactively, `fix` prompts securely for your IoT Wi-Fi passphrase (hidden input, never stored in shell history). For unattended runs, pass `--password-file /path/to/pw.txt` or `--password-env WIZ_WIFI_PW` (via `printf 'Passphrase: '; IFS= read -rs WIZ_WIFI_PW; echo; export WIZ_WIFI_PW`) plus `--ack-open-ap`.

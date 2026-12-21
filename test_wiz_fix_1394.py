@@ -1024,38 +1024,77 @@ class TestVerificationAndCli(unittest.TestCase):
                 watch_res = udp.watch_and_backup_subnet(
                     Path(td), cidr="192.0.2.0/24", watch_seconds=20.0, scan_interval=10.0, include_healthy=True
                 )
-            self.assertTrue(watch_res[TEST_MAC_1].ok)
-            self.assertFalse(watch_res[TEST_MAC_2].ok)
+            self.assertTrue(watch_res.outcomes[TEST_MAC_1].ok)
+            self.assertFalse(watch_res.outcomes[TEST_MAC_2].ok)
 
-        # watch_and_backup_subnet skips healthy 1.39.4 bulb (online >= 150s) and backs up dropping bulb
+        # watch_and_backup_subnet:
+        #   - failed first scan & 2 consecutive scan errors do NOT mark healthy bulb as affected
+        #   - dropping bulb IS backed up
+        #   - bulb still staged with 1 miss at deadline is flushed as inconclusive (never discarded)
         clock_h = {"t": 0.0}
         scan_round = {"n": 0}
+        b_inconc = udp.DiscoveredBulb(TEST_IP_3, TEST_MAC_3, "1.39.4", TEST_HOME_ID, "eu", "ESP25_SHRGB_01")
 
-        def fake_scan_healthy_vs_drop(**kwargs: object) -> dict[str, udp.DiscoveredBulb]:
+        def fake_scan_adversarial(**kwargs: object) -> dict[str, udp.DiscoveredBulb]:
             scan_round["n"] += 1
             if scan_round["n"] == 1:
-                return {TEST_MAC_1: b_ok, TEST_MAC_2: b_fail}  # both online at t=0
-            # bulb 2 drops after t=0; bulb 1 stays online all 160s
-            return {TEST_MAC_1: b_ok}
+                raise errors.WizTransportError("transient first scan blip")
+            if scan_round["n"] == 2:
+                return {TEST_MAC_1: b_ok, TEST_MAC_2: b_fail, TEST_MAC_3: b_inconc}
+            if scan_round["n"] in (3, 4):
+                raise errors.WizTransportError("two consecutive scan errors")
+            if scan_round["n"] in (5, 6):
+                # bulb 2 dropped on 2 real scans; bulbs 1 & 3 stay online
+                return {TEST_MAC_1: b_ok, TEST_MAC_3: b_inconc}
+            # Final scans: window restarts on first OK scan after outage (t=80), so full 150s
+            # observed uptime finishes at t=240; bulb 3 has 1 miss right at the 240s deadline.
+            if clock_h["t"] >= 240.0:
+                return {TEST_MAC_1: b_ok}
+            return {TEST_MAC_1: b_ok, TEST_MAC_3: b_inconc}
 
-        def fake_udp_both_ok(ip: str, method: str, **kwargs: object) -> dict[str, object]:
+        def fake_udp_all_ok(ip: str, method: str, **kwargs: object) -> dict[str, object]:
+            ip_to_mac = {TEST_IP_1: TEST_MAC_1, TEST_IP_2: TEST_MAC_2, TEST_IP_3: TEST_MAC_3}
             if method == "getSystemConfig":
-                return {"mac": TEST_MAC_1 if ip == TEST_IP_1 else TEST_MAC_2, "fwVersion": "1.39.4", "homeId": TEST_HOME_ID, "rgn": "eu"}
+                return {"mac": ip_to_mac[ip], "fwVersion": "1.39.4", "homeId": TEST_HOME_ID, "rgn": "eu"}
             return {"fadeIn": 0}
 
         with tempfile.TemporaryDirectory() as td:
             with (
-                mock.patch.object(udp, "scan_lan_bulbs", side_effect=fake_scan_healthy_vs_drop),
-                mock.patch.object(udp, "wiz_udp_get", side_effect=fake_udp_both_ok),
+                mock.patch.object(udp, "scan_lan_bulbs", side_effect=fake_scan_adversarial),
+                mock.patch.object(udp, "wiz_udp_get", side_effect=fake_udp_all_ok),
                 mock.patch("time.monotonic", side_effect=lambda: clock_h["t"]),
                 mock.patch("time.sleep", side_effect=lambda s: clock_h.__setitem__("t", clock_h["t"] + s)),
             ):
                 filtered = udp.watch_and_backup_subnet(
-                    Path(td), cidr="192.0.2.0/24", watch_seconds=160.0, scan_interval=20.0, healthy_threshold=150.0
+                    Path(td), cidr="192.0.2.0/24", watch_seconds=240.0, scan_interval=20.0, healthy_threshold=150.0
                 )
-            self.assertNotIn(TEST_MAC_1, filtered)  # healthy -> skipped!
-            self.assertIn(TEST_MAC_2, filtered)     # dropped -> backed up!
-            self.assertTrue(filtered[TEST_MAC_2].ok)
+            self.assertIn(TEST_MAC_1, filtered.skipped_healthy)
+            self.assertNotIn(TEST_MAC_1, filtered.outcomes)
+            self.assertIn(TEST_MAC_2, filtered.outcomes)
+            self.assertTrue(filtered.outcomes[TEST_MAC_2].ok)
+            self.assertIn(TEST_MAC_3, filtered.incomplete_macs)
+            self.assertIn(TEST_MAC_3, filtered.outcomes)
+            self.assertTrue(filtered.outcomes[TEST_MAC_3].ok)
+
+        # Write failure for one bulb does NOT abort other bulbs in watch
+        write_calls = {"n": 0}
+        real_write = udp.write_backup_atomic
+
+        def flaky_write(bdir: Path, mac: str, payload: dict) -> Path:
+            write_calls["n"] += 1
+            if mac == TEST_MAC_1:
+                raise OSError("disk full for bulb 1")
+            return real_write(bdir, mac, payload)
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(udp, "scan_lan_bulbs", return_value={TEST_MAC_1: b_ok, TEST_MAC_2: b_fail}),
+                mock.patch.object(udp, "wiz_udp_get", side_effect=fake_udp_all_ok),
+                mock.patch.object(udp, "write_backup_atomic", side_effect=flaky_write),
+            ):
+                w_err = udp.watch_and_backup_subnet(Path(td), cidr="192.0.2.0/24", watch_seconds=0.0)
+            self.assertFalse(w_err.outcomes[TEST_MAC_1].ok)
+            self.assertTrue(w_err.outcomes[TEST_MAC_2].ok)
 
         # --any-pairing: skips 1.38.0, retries bulb B after join timeout without premature idle-out,
         # and reports sweep_error when --count is unmet
@@ -1277,6 +1316,709 @@ class TestVerificationAndCli(unittest.TestCase):
                 ]
             )
         self.assertEqual(rc_ip, 0)
+
+    def test_v6_adversarial_regressions_empty_selectors_fw_gate_pinning_and_health_checks(self) -> None:
+        # C1: Empty target selectors MUST fail before touching batch or Wi-Fi
+        with mock.patch.object(cli, "cmd_batch") as mock_batch, mock.patch.object(cli, "create_wifi_controller") as mock_wifi:
+            for bad_args in (
+                ["fix", "--ip", "", "--ssid", "TestIoT", "--open-network", "--ack-open-ap"],
+                ["fix", "--mac", "", "--ssid", "TestIoT", "--open-network", "--ack-open-ap"],
+                ["fix", "--backup-dir", "", "--ssid", "TestIoT", "--open-network", "--ack-open-ap"],
+            ):
+                self.assertEqual(cli_entry.main(bad_args), 1)
+            mock_batch.assert_not_called()
+            mock_wifi.assert_not_called()
+
+        # H1/H5: Manual and targeted SoftAP provisioning reject 1.38.0 without --allow-other-fw
+        t1 = backup.ProvisionTarget(TEST_MAC_1, TEST_HOME_ID, "eu", TEST_IP_1, Path("b1.json"))
+        with (
+            mock.patch.object(softap, "check_softap_address_conflict", return_value=None),
+            mock.patch.object(
+                softap,
+                "softap_http_request",
+                return_value={"mac": TEST_MAC_1, "fw": "1.38.0", "status": 0},
+            ),
+        ):
+            with self.assertRaises(errors.WizIdentityError):
+                softap.run_manual_softap_provisioning(t1, "TestIoT", "TestPassword123", "pro", allow_other_fw=False)
+
+        fake_wifi_138 = _FakeWifi(["WiZConfig_0001"])
+        with (
+            mock.patch.object(softap, "check_softap_address_conflict", return_value=None),
+            mock.patch.object(
+                softap,
+                "softap_http_request",
+                return_value={"mac": TEST_MAC_1, "fw": "1.38.0", "status": 0},
+            ),
+            mock.patch("time.sleep"),
+        ):
+            sw = softap.run_auto_softap_provisioning(
+                [t1], "TestIoT", "TestPassword123", "pro", fake_wifi_138, wait_timeout=15.0, allow_other_fw=False
+            )
+        self.assertEqual(sw.outcomes, {})
+        self.assertIn(TEST_MAC_1, sw.skipped or {})
+
+        # H2: wait_for_ip_and_collect_backup pins first MAC across getter timeouts (rejects IP swap to bulb 2)
+        calls = {"sys": 0}
+
+        def fake_swap_udp(ip: str, method: str, **kwargs: object) -> dict[str, object]:
+            if method == "getSystemConfig":
+                calls["sys"] += 1
+                mac = TEST_MAC_1 if calls["sys"] == 1 else TEST_MAC_2
+                return {"mac": mac, "fwVersion": "1.39.4", "homeId": TEST_HOME_ID, "rgn": "eu"}
+            raise errors.WizTimeoutError("getUserConfig timed out")
+
+        with mock.patch.object(udp, "wiz_udp_get", side_effect=fake_swap_udp), mock.patch("time.sleep"):
+            with self.assertRaises(errors.WizIdentityError):
+                udp.wait_for_ip_and_collect_backup(TEST_IP_1, max_wait=5.0, poll_interval=0.01)
+
+        # M3/M5: --check-seconds 30 rejected BEFORE waiting or touching network
+        with mock.patch.object(cli, "wait_for_ip_and_collect_backup") as mock_wait:
+            rc_short = cli_entry.main(
+                [
+                    "fix",
+                    "--ip",
+                    TEST_IP_1,
+                    "--check-seconds",
+                    "30",
+                    "--ssid",
+                    "TestIoT",
+                    "--open-network",
+                    "--ack-open-ap",
+                    "--manual-wifi",
+                ]
+            )
+            self.assertEqual(rc_short, 1)
+            mock_wait.assert_not_called()
+
+        # M4 + H3: fix --ip skips healthy bulb WITHOUT creating backup file, and aborts on identity mismatch
+        with tempfile.TemporaryDirectory() as td:
+            payload = {
+                "schemaVersion": 1,
+                "ip": TEST_IP_1,
+                "mac": TEST_MAC_1,
+                "getSystemConfig": {"mac": TEST_MAC_1, "homeId": TEST_HOME_ID, "rgn": "eu", "fwVersion": "1.39.4"},
+            }
+            with (
+                mock.patch.object(cli, "check_softap_address_conflict", return_value=None),
+                mock.patch.object(cli, "wait_for_ip_and_collect_backup", return_value=(TEST_MAC_1, payload)),
+                mock.patch.object(
+                    cli,
+                    "verify_targets",
+                    return_value={TEST_MAC_1: verify.VerifyResult(TEST_MAC_1, TEST_IP_1, True, 16, 0, 5.0, 150.0, None, None)},
+                ),
+            ):
+                rc_healthy = cli_entry.main(
+                    [
+                        "fix",
+                        "--ip",
+                        TEST_IP_1,
+                        "--save-backup-dir",
+                        td,
+                        "--ssid",
+                        "TestIoT",
+                        "--open-network",
+                        "--ack-open-ap",
+                        "--manual-wifi",
+                    ]
+                )
+            self.assertEqual(rc_healthy, 0)
+            self.assertEqual(list(Path(td).glob("wiz_backup_*.json")), [])
+
+            # Identity mismatch during pre-check MUST abort (exit 1) and never write backup
+            with (
+                mock.patch.object(cli, "check_softap_address_conflict", return_value=None),
+                mock.patch.object(cli, "wait_for_ip_and_collect_backup", return_value=(TEST_MAC_1, payload)),
+                mock.patch.object(
+                    cli,
+                    "verify_targets",
+                    return_value={
+                        TEST_MAC_1: verify.VerifyResult(
+                            TEST_MAC_1, TEST_IP_1, False, 0, 0, 0.0, None, "MAC mismatch", "identity"
+                        )
+                    },
+                ),
+            ):
+                rc_id_err = cli_entry.main(
+                    [
+                        "fix",
+                        "--ip",
+                        TEST_IP_1,
+                        "--save-backup-dir",
+                        td,
+                        "--ssid",
+                        "TestIoT",
+                        "--open-network",
+                        "--ack-open-ap",
+                        "--manual-wifi",
+                    ]
+                )
+            self.assertEqual(rc_id_err, 1)
+            self.assertEqual(list(Path(td).glob("wiz_backup_*.json")), [])
+
+        # H2 (empty scan): backup --cidr with zero bulbs discovered must exit 1
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(udp, "scan_lan_bulbs", return_value={}):
+                rc_empty = cli_entry.main(["backup", "--cidr", "192.0.2.0/24", "--backup-dir", td])
+            self.assertEqual(rc_empty, 1)
+
+        # Open-pairing with 1 skipped 1.38.0 bulb + 1 unreachable AP must set sweep_error (exit 1)
+        fake_wifi_mix = _FakeWifi(["WiZConfig_0001", "WiZConfig_0002"])
+        orig_a = fake_wifi_mix._associate_softap
+
+        def mix_assoc(ssid: str) -> None:
+            if ssid == "WiZConfig_0002":
+                raise errors.WizTimeoutError("unreachable AP")
+            orig_a(ssid)
+
+        fake_wifi_mix._associate_softap = mix_assoc  # type: ignore[method-assign]
+        clock_mix = {"t": 0.0}
+        with (
+            mock.patch.object(softap, "check_softap_address_conflict", return_value=None),
+            mock.patch.object(
+                softap,
+                "softap_http_request",
+                return_value={"mac": TEST_MAC_1, "fw": "1.38.0", "status": 0},
+            ),
+            mock.patch("time.monotonic", side_effect=lambda: clock_mix["t"]),
+            mock.patch("time.sleep", side_effect=lambda s: clock_mix.__setitem__("t", clock_mix["t"] + s)),
+        ):
+            mix_sw = softap.run_auto_softap_provisioning(
+                None,
+                "TestIoT",
+                "TestPassword123",
+                "pro",
+                fake_wifi_mix,
+                wait_timeout=20.0,
+                scan_interval=5.0,
+                retry_cooldown=10.0,
+                open_pairing_home=(TEST_HOME_ID, "eu"),
+            )
+        self.assertIn(TEST_MAC_1, mix_sw.skipped or {})
+        self.assertIsNotNone(mix_sw.sweep_error)
+
+    def test_v7_adversarial_regressions(self) -> None:
+        # 1. Strict 1.39.<patch> firmware validation rejects truncated '1.39.' everywhere
+        self.assertFalse(validation.is_affected_fw_version("1.39."))
+        self.assertFalse(validation.is_affected_fw_version("1.39.x"))
+        self.assertFalse(validation.is_affected_fw_version(""))
+        self.assertTrue(validation.is_affected_fw_version("1.39.4"))
+        self.assertTrue(validation.is_affected_fw_version("1.39.12-rc1"))
+        with self.assertRaises(errors.WizIdentityError):
+            udp.check_firmware_affected({"fwVersion": "1.39."})
+        t_trunc = backup.ProvisionTarget(TEST_MAC_1, TEST_HOME_ID, "eu", TEST_IP_1, Path("b.json"))
+        with self.assertRaises(errors.WizIdentityError):
+            softap.provision_connected_softap(
+                t_trunc, {"mac": TEST_MAC_1, "fw": "1.39.", "status": 0}, "TestIoT", "TestPassword123", "pro"
+            )
+
+        # 2. Host-side ENETUNREACH/ENETDOWN in CIDR scan raises WizTransportError (never returns {})
+        class _EnedownSock:
+            def setblocking(self, flag: bool) -> None:
+                pass
+
+            def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+                raise OSError(errno.ENETUNREACH, "Network is unreachable")
+
+            def close(self) -> None:
+                pass
+
+            def fileno(self) -> int:
+                return 99
+
+        class _DummySel:
+            def register(self, *args: object, **kwargs: object) -> None:
+                pass
+
+            def select(self, timeout: float = 0.0) -> list[object]:
+                return []
+
+            def close(self) -> None:
+                pass
+
+        with (
+            mock.patch("socket.socket", return_value=_EnedownSock()),
+            mock.patch("selectors.DefaultSelector", return_value=_DummySel()),
+        ):
+            with self.assertRaises(errors.WizTransportError):
+                udp.scan_lan_bulbs(cidr="192.0.2.0/30", timeout=0.1)
+
+        # Raw socket creation OSError wrapped in WizTransportError
+        with mock.patch("socket.socket", side_effect=OSError(errno.EMFILE, "too many open files")):
+            with self.assertRaises(errors.WizTransportError):
+                udp.scan_lan_bulbs(cidr="192.0.2.0/30", timeout=0.1)
+
+        # 3. wiz_udp_get raises WizTransportError (not WizTimeoutError) on host-side ENETDOWN,
+        #    and verify_targets classifies RPC/malformed/transport errors as failure_kind="other"
+        class _HostDownUdpSock:
+            def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+                raise OSError(errno.ENETDOWN, "Network is down")
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch("socket.socket", return_value=_HostDownUdpSock()):
+            with self.assertRaises(errors.WizTransportError):
+                udp.wiz_udp_get(TEST_IP_1, "getSystemConfig", timeout=0.1, retries=1)
+
+        for non_timeout_err in (
+            errors.WizRpcRejectedError("code=-32600"),
+            errors.WizMalformedReplyError("bad mac"),
+            errors.WizTransportError("ENETDOWN"),
+        ):
+            clk_v = {"t": 0.0}
+            with (
+                mock.patch.object(verify, "get_system_config", side_effect=non_timeout_err),
+                mock.patch("time.monotonic", side_effect=lambda: clk_v["t"]),
+                mock.patch("time.sleep", side_effect=lambda s: clk_v.__setitem__("t", clk_v["t"] + s)),
+            ):
+                vres = verify.verify_targets(
+                    [verify.VerifyTarget(TEST_IP_1, TEST_MAC_1)], duration=20, interval=10
+                )
+            self.assertFalse(vres[TEST_MAC_1].passed)
+            self.assertEqual(vres[TEST_MAC_1].failure_kind, "other")
+
+        # True WizTimeoutError -> failure_kind="connectivity"
+        clk_t = {"t": 0.0}
+        with (
+            mock.patch.object(verify, "get_system_config", side_effect=errors.WizTimeoutError("timeout")),
+            mock.patch("time.monotonic", side_effect=lambda: clk_t["t"]),
+            mock.patch("time.sleep", side_effect=lambda s: clk_t.__setitem__("t", clk_t["t"] + s)),
+        ):
+            vres_t = verify.verify_targets(
+                [verify.VerifyTarget(TEST_IP_1, TEST_MAC_1)], duration=20, interval=10
+            )
+        self.assertEqual(vres_t[TEST_MAC_1].failure_kind, "connectivity")
+
+        # 4. Failed backup write on confirmed drop is NEVER forgotten / reclassified as healthy
+        b1 = udp.DiscoveredBulb(TEST_IP_1, TEST_MAC_1, "1.39.4", TEST_HOME_ID, "eu", "ESP25_SHRGB_01")
+        clk_f = {"t": 0.0}
+        rnd_f = {"n": 0}
+
+        def scan_drop_then_recover(**kwargs: object) -> dict[str, udp.DiscoveredBulb]:
+            rnd_f["n"] += 1
+            if rnd_f["n"] in (2, 3):
+                return {}  # 2 consecutive misses -> confirmed affected
+            return {TEST_MAC_1: b1}
+
+        def udp_ok_1(ip: str, method: str, **kwargs: object) -> dict[str, object]:
+            if method == "getSystemConfig":
+                return {"mac": TEST_MAC_1, "fwVersion": "1.39.4", "homeId": TEST_HOME_ID, "rgn": "eu"}
+            return {"fadeIn": 0}
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(udp, "scan_lan_bulbs", side_effect=scan_drop_then_recover),
+                mock.patch.object(udp, "wiz_udp_get", side_effect=udp_ok_1),
+                mock.patch.object(udp, "write_backup_atomic", side_effect=OSError("disk full")),
+                mock.patch("time.monotonic", side_effect=lambda: clk_f["t"]),
+                mock.patch("time.sleep", side_effect=lambda s: clk_f.__setitem__("t", clk_f["t"] + s)),
+            ):
+                res_fail = udp.watch_and_backup_subnet(
+                    Path(td), cidr="192.0.2.0/24", watch_seconds=260.0, scan_interval=20.0, healthy_threshold=150.0
+                )
+            self.assertNotIn(TEST_MAC_1, res_fail.skipped_healthy)
+            self.assertIn(TEST_MAC_1, res_fail.outcomes)
+            self.assertFalse(res_fail.outcomes[TEST_MAC_1].ok)
+
+        # 5. Scan error resets window_start to NEXT successful scan (135s observed recovery != healthy)
+        clk_r = {"t": 0.0}
+        rnd_r = {"n": 0}
+
+        def scan_outage_short_recovery(**kwargs: object) -> dict[str, udp.DiscoveredBulb]:
+            rnd_r["n"] += 1
+            if rnd_r["n"] == 2:
+                raise errors.WizTransportError("outage at t=20")
+            return {TEST_MAC_1: b1}
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(udp, "scan_lan_bulbs", side_effect=scan_outage_short_recovery),
+                mock.patch.object(udp, "wiz_udp_get", side_effect=udp_ok_1),
+                mock.patch("time.monotonic", side_effect=lambda: clk_r["t"]),
+                mock.patch("time.sleep", side_effect=lambda s: clk_r.__setitem__("t", clk_r["t"] + s)),
+            ):
+                # t=0 OK (staged), t=20 FAIL (window cleared), t=40 OK (window starts at 40),
+                # deadline t=175 -> only 135s observed since t=40 -> must NOT be skipped_healthy
+                res_short = udp.watch_and_backup_subnet(
+                    Path(td), cidr="192.0.2.0/24", watch_seconds=175.0, scan_interval=20.0, healthy_threshold=150.0
+                )
+            self.assertNotIn(TEST_MAC_1, res_short.skipped_healthy)
+            self.assertIn(TEST_MAC_1, res_short.incomplete_macs)
+
+        # 6. KeyboardInterrupt on first deadline flush still saves second staged backup
+        b2 = udp.DiscoveredBulb(TEST_IP_2, TEST_MAC_2, "1.39.4", TEST_HOME_ID, "eu", "ESP25_SHRGB_01")
+        clk_ki = {"t": 0.0}
+        real_write = udp.write_backup_atomic
+        ki_calls = {"n": 0}
+
+        def ki_on_first_write(bdir: Path, mac: str, payload: dict) -> Path:
+            ki_calls["n"] += 1
+            if ki_calls["n"] == 1:
+                raise KeyboardInterrupt()
+            return real_write(bdir, mac, payload)
+
+        def udp_ok_12(ip: str, method: str, **kwargs: object) -> dict[str, object]:
+            m = TEST_MAC_1 if ip == TEST_IP_1 else TEST_MAC_2
+            if method == "getSystemConfig":
+                return {"mac": m, "fwVersion": "1.39.4", "homeId": TEST_HOME_ID, "rgn": "eu"}
+            return {"fadeIn": 0}
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(
+                    udp,
+                    "scan_lan_bulbs",
+                    side_effect=lambda **kw: {} if clk_ki["t"] == 0.0 else {TEST_MAC_1: b1, TEST_MAC_2: b2},
+                ),
+                mock.patch.object(udp, "wiz_udp_get", side_effect=udp_ok_12),
+                mock.patch.object(udp, "write_backup_atomic", side_effect=ki_on_first_write),
+                mock.patch("time.monotonic", side_effect=lambda: clk_ki["t"]),
+                mock.patch("time.sleep", side_effect=lambda s: clk_ki.__setitem__("t", clk_ki["t"] + s)),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    udp.watch_and_backup_subnet(
+                        Path(td), cidr="192.0.2.0/24", watch_seconds=160.0, scan_interval=100.0, healthy_threshold=150.0
+                    )
+            self.assertEqual(len(list(Path(td).glob("wiz_backup_*.json"))), 1)
+
+        # 7. Watch where scan 1 sees only 1.38.0 and all later scans fail exits 1 (incomplete coverage)
+        b_old = udp.DiscoveredBulb(TEST_IP_1, TEST_MAC_1, "1.38.0", TEST_HOME_ID, "eu", "ESP25_SHRGB_01")
+        clk_cov = {"t": 0.0}
+        rnd_cov = {"n": 0}
+
+        def scan_first_only(**kwargs: object) -> dict[str, udp.DiscoveredBulb]:
+            rnd_cov["n"] += 1
+            if rnd_cov["n"] == 1:
+                return {TEST_MAC_1: b_old}
+            raise errors.WizTransportError("network lost")
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(udp, "scan_lan_bulbs", side_effect=scan_first_only),
+                mock.patch("time.monotonic", side_effect=lambda: clk_cov["t"]),
+                mock.patch("time.sleep", side_effect=lambda s: clk_cov.__setitem__("t", clk_cov["t"] + s)),
+            ):
+                rc_cov = cli_entry.main(
+                    ["backup", "--cidr", "192.0.2.0/24", "--backup-dir", td, "--watch", "60"]
+                )
+            self.assertEqual(rc_cov, 1)
+
+        # 8. fix --ip --force --reg eu with empty bulb rgn="" writes a backup loadable by load_backup_record
+        with tempfile.TemporaryDirectory() as td:
+            empty_rgn_payload = {
+                "schemaVersion": backup.BACKUP_SCHEMA_VERSION,
+                "ip": TEST_IP_1,
+                "mac": TEST_MAC_1,
+                "captured_utc": "2026-01-01T00:00:00Z",
+                "getSystemConfig": {
+                    "mac": TEST_MAC_1,
+                    "fwVersion": "1.39.4",
+                    "homeId": TEST_HOME_ID,
+                    "rgn": "",
+                },
+            }
+            with (
+                mock.patch.object(cli, "check_softap_address_conflict", return_value=None),
+                mock.patch.object(
+                    cli, "wait_for_ip_and_collect_backup", return_value=(TEST_MAC_1, empty_rgn_payload)
+                ),
+                mock.patch.object(cli, "_execute_single_target", return_value=0),
+            ):
+                rc_rgn = cli_entry.main(
+                    [
+                        "fix",
+                        "--ip",
+                        TEST_IP_1,
+                        "--reg",
+                        "eu",
+                        "--force",
+                        "--save-backup-dir",
+                        td,
+                        "--ssid",
+                        "TestIoT",
+                        "--open-network",
+                        "--ack-open-ap",
+                        "--manual-wifi",
+                    ]
+                )
+            self.assertEqual(rc_rgn, 0)
+            saved_files = list(Path(td).glob("wiz_backup_*.json"))
+            self.assertEqual(len(saved_files), 1)
+            loaded = backup.load_backup_record(saved_files[0], expected_mac=TEST_MAC_1)
+            self.assertEqual(loaded.reg, "eu")
+
+        # 9. Open-pairing: skipped 1.38.0 + AP that fails association then disappears -> sweep_error set!
+        scan_seq = [["WiZConfig_0001", "WiZConfig_0002"], [], [], []]
+        seq_idx = {"i": 0}
+        fake_wifi_dis = _FakeWifi([])
+
+        def seq_scan() -> list[str]:
+            i = min(seq_idx["i"], len(scan_seq) - 1)
+            seq_idx["i"] += 1
+            return list(scan_seq[i])
+
+        orig_dis_assoc = fake_wifi_dis._associate_softap
+
+        def dis_assoc(ssid: str) -> None:
+            if ssid == "WiZConfig_0002":
+                raise errors.WizTimeoutError("failed join")
+            orig_dis_assoc(ssid)
+
+        fake_wifi_dis.scan_wizconfig_ssids = seq_scan  # type: ignore[method-assign]
+        fake_wifi_dis._associate_softap = dis_assoc  # type: ignore[method-assign]
+        clk_dis = {"t": 0.0}
+        with (
+            mock.patch.object(softap, "check_softap_address_conflict", return_value=None),
+            mock.patch.object(
+                softap,
+                "softap_http_request",
+                return_value={"mac": TEST_MAC_1, "fw": "1.38.0", "status": 0},
+            ),
+            mock.patch("time.monotonic", side_effect=lambda: clk_dis["t"]),
+            mock.patch("time.sleep", side_effect=lambda s: clk_dis.__setitem__("t", clk_dis["t"] + s)),
+        ):
+            sw_dis = softap.run_auto_softap_provisioning(
+                None,
+                "TestIoT",
+                "TestPassword123",
+                "pro",
+                fake_wifi_dis,
+                wait_timeout=120.0,
+                idle_timeout=10.0,
+                scan_interval=5.0,
+                retry_cooldown=10.0,
+                open_pairing_home=(TEST_HOME_ID, "eu"),
+            )
+        self.assertIn(TEST_MAC_1, sw_dis.skipped or {})
+        self.assertIsNotNone(sw_dis.sweep_error)
+        self.assertIn("WiZConfig_0002", sw_dis.sweep_error or "")
+
+        # 10. Open-pairing: deadline passes WHILE last bulb finishes provisioning -> no false failure!
+        fake_wifi_dl = _FakeWifi(["WiZConfig_0001"])
+        clk_dl = {"t": 0.0}
+
+        def slow_prov(*args: object, **kwargs: object) -> softap.ProvisionOutcome:
+            clk_dl["t"] += 25.0  # crosses wait_timeout=20.0 while finishing cleanly
+            return softap.ProvisionOutcome(TEST_MAC_1, softap.ProvisionStatus.PROVISIONED)
+
+        with (
+            mock.patch.object(softap, "check_softap_address_conflict", return_value=None),
+            mock.patch.object(
+                softap,
+                "softap_http_request",
+                return_value={"mac": TEST_MAC_1, "fw": "1.39.4", "status": 0},
+            ),
+            mock.patch.object(softap, "provision_connected_softap", side_effect=slow_prov),
+            mock.patch("time.monotonic", side_effect=lambda: clk_dl["t"]),
+            mock.patch("time.sleep", side_effect=lambda s: clk_dl.__setitem__("t", clk_dl["t"] + s)),
+        ):
+            sw_dl = softap.run_auto_softap_provisioning(
+                None,
+                "TestIoT",
+                "TestPassword123",
+                "pro",
+                fake_wifi_dl,
+                wait_timeout=20.0,
+                idle_timeout=10.0,
+                scan_interval=5.0,
+                open_pairing_home=(TEST_HOME_ID, "eu"),
+            )
+        self.assertIsNone(sw_dl.sweep_error)
+        self.assertEqual(sw_dl.outcomes[TEST_MAC_1].status, softap.ProvisionStatus.PROVISIONED)
+
+        # 11. Blank --home-from "" rejected instead of silently falling back to LAN scan
+        with self.assertRaises(ValueError):
+            udp.resolve_home_config(sample_ip="")
+
+        # 12. Mid-sweep ENETDOWN (after first sendto succeeds) & recvfrom ENETDOWN raise WizTransportError
+        class _MidDropSock:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def setblocking(self, flag: bool) -> None:
+                pass
+
+            def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+                self.calls += 1
+                if self.calls == 1:
+                    return len(data)
+                raise OSError(errno.ENETDOWN, "Network is down mid-sweep")
+
+            def close(self) -> None:
+                pass
+
+        with (
+            mock.patch("socket.socket", return_value=_MidDropSock()),
+            mock.patch("selectors.DefaultSelector", return_value=_DummySel()),
+        ):
+            with self.assertRaises(errors.WizTransportError):
+                udp.scan_lan_bulbs(cidr="192.0.2.0/30", timeout=0.1)
+
+        class _RecvFailSock:
+            def setblocking(self, flag: bool) -> None:
+                pass
+
+            def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+                return len(data)
+
+            def recvfrom(self, n: int) -> tuple[bytes, tuple[str, int]]:
+                raise OSError(errno.ENETDOWN, "Network down on recv")
+
+            def close(self) -> None:
+                pass
+
+        class _ReadySel(_DummySel):
+            def select(self, timeout: float = 0.0) -> list[object]:
+                return [(None, 1)]
+
+        with (
+            mock.patch("socket.socket", return_value=_RecvFailSock()),
+            mock.patch("selectors.DefaultSelector", return_value=_ReadySel()),
+        ):
+            with self.assertRaises(errors.WizTransportError):
+                udp.scan_lan_bulbs(cidr="192.0.2.0/30", timeout=0.1)
+
+        # Selector setup OSError wrapped in WizTransportError
+        with (
+            mock.patch("socket.socket", return_value=_EnedownSock()),
+            mock.patch("selectors.DefaultSelector", side_effect=OSError(errno.EMFILE, "selector fail")),
+        ):
+            with self.assertRaises(errors.WizTransportError):
+                udp.scan_lan_bulbs(cidr="192.0.2.0/30", timeout=0.1)
+
+        # 13. --count 1 with 2 visible APs succeeds without false unresolved sweep_error
+        fake_wifi_cnt = _FakeWifi(["WiZConfig_0001", "WiZConfig_0002"])
+        with (
+            mock.patch.object(softap, "check_softap_address_conflict", return_value=None),
+            mock.patch.object(
+                softap,
+                "softap_http_request",
+                return_value={"mac": TEST_MAC_1, "fw": "1.39.4", "status": 0},
+            ),
+            mock.patch.object(
+                softap,
+                "provision_connected_softap",
+                return_value=softap.ProvisionOutcome(TEST_MAC_1, softap.ProvisionStatus.PROVISIONED),
+            ),
+        ):
+            sw_cnt = softap.run_auto_softap_provisioning(
+                None,
+                "TestIoT",
+                "TestPassword123",
+                "pro",
+                fake_wifi_cnt,
+                wait_timeout=30.0,
+                max_count=1,
+                open_pairing_home=(TEST_HOME_ID, "eu"),
+            )
+        self.assertIsNone(sw_cnt.sweep_error)
+        self.assertEqual(len(sw_cnt.outcomes), 1)
+
+        # 14. verify_targets with max_consecutive_misses=4, duration=0 and RPC errors -> failure_kind="other"
+        clk_rpc = {"t": 0.0}
+        with (
+            mock.patch.object(
+                verify, "get_system_config", side_effect=errors.WizRpcRejectedError("code=-32600")
+            ),
+            mock.patch("time.monotonic", side_effect=lambda: clk_rpc["t"]),
+            mock.patch("time.sleep", side_effect=lambda s: clk_rpc.__setitem__("t", clk_rpc["t"] + s)),
+        ):
+            vr_rpc = verify.verify_targets(
+                [verify.VerifyTarget(TEST_IP_1, TEST_MAC_1)],
+                duration=0,
+                interval=5,
+                max_consecutive_misses=4,
+            )
+        self.assertFalse(vr_rpc[TEST_MAC_1].passed)
+        self.assertEqual(vr_rpc[TEST_MAC_1].failure_kind, "other")
+
+        # 15. Explicit wait loops retry transient WizTransportError on BOTH getSystemConfig AND getUserConfig
+        roam_calls = {"n": 0}
+
+        def roam_then_ok(ip: str, method: str, **kwargs: object) -> dict[str, object]:
+            roam_calls["n"] += 1
+            if roam_calls["n"] == 1:
+                raise errors.WizTransportError("transient ENETUNREACH on getSystemConfig")
+            if roam_calls["n"] == 3 and method == "getUserConfig":
+                raise errors.WizTransportError("transient ENETDOWN on getUserConfig")
+            if method == "getSystemConfig":
+                return {"mac": TEST_MAC_1, "fwVersion": "1.39.4", "homeId": TEST_HOME_ID, "rgn": "eu"}
+            return {"fadeIn": 0}
+
+        clk_roam = {"t": 0.0}
+        with (
+            mock.patch.object(udp, "wiz_udp_get", side_effect=roam_then_ok),
+            mock.patch("time.monotonic", side_effect=lambda: clk_roam["t"]),
+            mock.patch("time.sleep", side_effect=lambda s: clk_roam.__setitem__("t", clk_roam["t"] + s)),
+        ):
+            m_roam, _ = udp.wait_for_ip_and_collect_backup(TEST_IP_1, max_wait=10.0, poll_interval=1.0)
+        self.assertEqual(m_roam, TEST_MAC_1)
+
+        # Exhausted ENOBUFS on CIDR sweep & selector cleanup OSError raise WizTransportError
+        class _EnobufsSock:
+            def setblocking(self, flag: bool) -> None:
+                pass
+
+            def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+                if addr[0] == "192.0.2.2":
+                    raise OSError(errno.ENOBUFS, "No buffer space available")
+                return len(data)
+
+            def recvfrom(self, n: int) -> tuple[bytes, tuple[str, int]]:
+                raise BlockingIOError()
+
+            def close(self) -> None:
+                pass
+
+        with (
+            mock.patch("socket.socket", return_value=_EnobufsSock()),
+            mock.patch("selectors.DefaultSelector", return_value=_DummySel()),
+        ):
+            with self.assertRaises(errors.WizTransportError):
+                udp.scan_lan_bulbs(cidr="192.0.2.0/30", timeout=0.05)
+
+        class _CleanupErrSel(_DummySel):
+            def close(self) -> None:
+                raise OSError(errno.EIO, "selector close failed")
+
+        class _OkSock:
+            def setblocking(self, flag: bool) -> None:
+                pass
+
+            def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+                return len(data)
+
+            def close(self) -> None:
+                pass
+
+        with (
+            mock.patch("socket.socket", return_value=_OkSock()),
+            mock.patch("selectors.DefaultSelector", return_value=_CleanupErrSel()),
+        ):
+            with self.assertRaises(errors.WizTransportError):
+                udp.scan_lan_bulbs(cidr="192.0.2.0/30", timeout=0.05)
+
+        # 16. Mid-watch 40s outage in a longer watch flags coverage_incomplete (exit 1) even if final scan OK
+        clk_mid = {"t": 0.0}
+        rnd_mid = {"n": 0}
+
+        def scan_mid_outage(**kwargs: object) -> dict[str, udp.DiscoveredBulb]:
+            rnd_mid["n"] += 1
+            if rnd_mid["n"] in (2, 3, 4):
+                raise errors.WizTransportError("40s mid-watch outage")
+            return {TEST_MAC_1: b_old}
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(udp, "scan_lan_bulbs", side_effect=scan_mid_outage),
+                mock.patch("time.monotonic", side_effect=lambda: clk_mid["t"]),
+                mock.patch("time.sleep", side_effect=lambda s: clk_mid.__setitem__("t", clk_mid["t"] + s)),
+            ):
+                rc_mid = cli_entry.main(
+                    ["backup", "--cidr", "192.0.2.0/24", "--backup-dir", td, "--watch", "120"]
+                )
+            self.assertEqual(rc_mid, 1)
 
 
 if __name__ == "__main__":
