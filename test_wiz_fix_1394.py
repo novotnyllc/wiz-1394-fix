@@ -2505,6 +2505,231 @@ class TestVerificationAndCli(unittest.TestCase):
             with self.assertRaises(errors.WizWifiError):
                 ctrl_same._verify_restored_association("198.51.100.10")  # different /24 -> rejected
 
+    def test_lan_complete_retries_transient_errors_and_wave_batching(self) -> None:
+        # 1. complete_provision_over_lan retries transient transport/timeout errors after Wi-Fi restore
+        calls: list[tuple[str, str]] = []
+        state = {"get_n": 0}
+
+        def fake_flaky_http(host: str, port: int, method: str, path: str, **kw: object) -> dict:
+            calls.append((method, path))
+            if method == "GET":
+                state["get_n"] += 1
+                if state["get_n"] < 3:
+                    raise errors.WizTransportError("no route yet")
+                return {"mac": TEST_MAC_1, "fw": "1.39.4", "status": 5}
+            return {}
+
+        with (
+            mock.patch.object(softap, "_wiz_http_request", side_effect=fake_flaky_http),
+            mock.patch("time.sleep"),
+        ):
+            self.assertTrue(
+                softap.complete_provision_over_lan(TEST_IP_1, TEST_MAC_1, attempts=4, retry_delay=0.01)
+            )
+        self.assertEqual(
+            calls, [("GET", "/device"), ("GET", "/device"), ("GET", "/device"), ("POST", "/complete")]
+        )
+
+        # 2. Low-level run_mqtt_reset_listener still refuses > max_batch simultaneous MACs
+        nine_macs = [f"444f8e0000{i:02d}" for i in range(1, 10)]
+        with self.assertRaises(ValueError) as cm:
+            mqtt_reset.run_mqtt_reset_listener(nine_macs[:5], timeout=1.0)
+        self.assertIn("wave limit: 4", str(cm.exception))
+        self.assertEqual(cli.main(["mqtt-reset", "--mac", TEST_MAC_1, "--batch-size", "0"]), 1)
+
+        # 3. 9 backups with `fix --backup-dir ... --mqtt-reset` automatically run in 3 waves [4, 4, 1],
+        #    NEVER resetting Wave N+1 until Wave N is provisioned & confirmed on LAN, then verifying all 9 once.
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            for i, mac in enumerate(nine_macs, start=1):
+                ip = f"192.0.2.{40 + i}"
+                payload = {
+                    "schemaVersion": backup.BACKUP_SCHEMA_VERSION,
+                    "saved_at": "2026-01-01T00:00:00Z",
+                    "ip": ip,
+                    "mac": mac,
+                    "getSystemConfig": {"mac": mac, "fwVersion": "1.39.4", "homeId": TEST_HOME_ID, "rgn": "eu"},
+                    "getUserConfig": {},
+                }
+                backup.write_backup_atomic(bdir, mac, payload)
+
+            events: list[tuple[str, list[str]]] = []
+
+            def fake_mqtt_wave(macs: list[str], **kw: object) -> dict[str, mqtt_reset.MqttResetOutcome]:
+                events.append(("reset", list(macs)))
+                return {
+                    m: mqtt_reset.MqttResetOutcome(mac=m, status="reset_sent", fw_version="1.39.4")
+                    for m in macs
+                }
+
+            def fake_softap_wave(**kw: object) -> softap.SweepResult:
+                tlist = kw["targets"]
+                macs = [t.mac for t in tlist]
+                events.append(("provision", macs))
+                return softap.SweepResult(
+                    outcomes={
+                        t.mac: softap.ProvisionOutcome(t.mac, softap.ProvisionStatus.PROVISIONED, ip=t.ip)
+                        for t in tlist
+                    }
+                )
+
+            def fake_discover(mac: str, **kw: object) -> tuple[str, dict[str, object]]:
+                events.append(("lan_confirm", [mac]))
+                idx = nine_macs.index(mac) + 1
+                return f"192.0.2.{40 + idx}", {
+                    "mac": mac,
+                    "fwVersion": "1.39.4",
+                    "homeId": TEST_HOME_ID,
+                    "rgn": "eu",
+                }
+
+            def fake_verify(vlist: list[verify.VerifyTarget], **kw: object) -> dict[str, verify.VerifyResult]:
+                events.append(("verify", [v.mac for v in vlist]))
+                return {
+                    v.mac: verify.VerifyResult(
+                        mac=v.mac, ip=v.ip, passed=True, ok_count=3, total_misses=0, max_rtt_ms=5.0
+                    )
+                    for v in vlist
+                }
+
+            fake_wifi = _FakeWifi()
+            with (
+                mock.patch.object(cli, "create_wifi_controller", return_value=fake_wifi),
+                mock.patch.object(cli, "check_softap_address_conflict", return_value=None),
+                mock.patch.object(cli, "run_mqtt_reset_listener", side_effect=fake_mqtt_wave),
+                mock.patch.object(cli, "run_auto_softap_provisioning", side_effect=fake_softap_wave),
+                mock.patch.object(cli, "discover_bulb_by_mac", side_effect=fake_discover),
+                mock.patch.object(cli, "verify_targets", side_effect=fake_verify),
+            ):
+                rc = cli.main(
+                    [
+                        "fix",
+                        "--no-env",
+                        "--backup-dir",
+                        str(bdir),
+                        "--mqtt-reset",
+                        "--ssid",
+                        "IoT-24",
+                        "--open-network",
+                        "--ack-open-ap",
+                        "--verify-seconds",
+                        "180",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+
+            # Verify strict wave ordering: wave 1 (4) fully reset->provision->lan_confirm before wave 2 (4), then wave 3 (1), then 1 shared verify of all 9
+            reset_waves = [macs for kind, macs in events if kind == "reset"]
+            prov_waves = [macs for kind, macs in events if kind == "provision"]
+            verify_calls = [macs for kind, macs in events if kind == "verify"]
+            self.assertEqual([len(w) for w in reset_waves], [4, 4, 1])
+            self.assertEqual([len(w) for w in prov_waves], [4, 4, 1])
+            self.assertEqual(len(verify_calls), 1)
+            self.assertEqual(len(verify_calls[0]), 9)
+
+            # Wave 2 reset must happen strictly AFTER all 4 Wave 1 lan_confirm events
+            w2_reset_idx = next(i for i, (k, m) in enumerate(events) if k == "reset" and len(m) == 4 and i > 0)
+            w1_macs = set(reset_waves[0])
+            w1_confirms = [i for i, (k, m) in enumerate(events) if k == "lan_confirm" and m[0] in w1_macs]
+            self.assertEqual(len(w1_confirms), 4)
+            self.assertLess(max(w1_confirms), w2_reset_idx)
+
+            # 4. Fail-safe stop: if a bulb in Wave 1 fails SoftAP, Waves 2 and 3 are NEVER reset
+            fail_events: list[tuple[str, list[str]]] = []
+
+            def fake_mqtt_wave_fail(macs: list[str], **kw: object) -> dict[str, mqtt_reset.MqttResetOutcome]:
+                fail_events.append(("reset", list(macs)))
+                return {
+                    m: mqtt_reset.MqttResetOutcome(mac=m, status="reset_sent", fw_version="1.39.4")
+                    for m in macs
+                }
+
+            def fake_softap_wave_fail(**kw: object) -> softap.SweepResult:
+                tlist = kw["targets"]
+                fail_events.append(("provision", [t.mac for t in tlist]))
+                outs = {}
+                for idx, t in enumerate(tlist):
+                    if idx == 3:
+                        outs[t.mac] = softap.ProvisionOutcome(
+                            t.mac, softap.ProvisionStatus.NOT_FOUND, ip=t.ip, error="out of range"
+                        )
+                    else:
+                        outs[t.mac] = softap.ProvisionOutcome(t.mac, softap.ProvisionStatus.PROVISIONED, ip=t.ip)
+                return softap.SweepResult(outcomes=outs)
+
+            with (
+                mock.patch.object(cli, "create_wifi_controller", return_value=fake_wifi),
+                mock.patch.object(cli, "check_softap_address_conflict", return_value=None),
+                mock.patch.object(cli, "run_mqtt_reset_listener", side_effect=fake_mqtt_wave_fail),
+                mock.patch.object(cli, "run_auto_softap_provisioning", side_effect=fake_softap_wave_fail),
+                mock.patch.object(cli, "discover_bulb_by_mac", side_effect=fake_discover),
+                mock.patch.object(cli, "verify_targets", side_effect=fake_verify),
+            ):
+                rc_fail = cli.main(
+                    [
+                        "fix",
+                        "--no-env",
+                        "--backup-dir",
+                        str(bdir),
+                        "--mqtt-reset",
+                        "--ssid",
+                        "IoT-24",
+                        "--open-network",
+                        "--ack-open-ap",
+                        "--verify-seconds",
+                        "180",
+                    ]
+                )
+            self.assertEqual(rc_fail, 1)
+            self.assertEqual(len([e for e in fail_events if e[0] == "reset"]), 1)
+
+            # 5. Non-interactive without --mqtt-reset refuses 9 targets (> batch_size 4) unless --batch-size 9
+            import io
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(cli, "create_wifi_controller", return_value=fake_wifi),
+                mock.patch.object(cli, "check_softap_address_conflict", return_value=None),
+                mock.patch.object(sys.stdin, "isatty", return_value=False),
+                mock.patch("sys.stderr", err_buf),
+            ):
+                rc_ni = cli.main(
+                    [
+                        "fix",
+                        "--no-env",
+                        "--backup-dir",
+                        str(bdir),
+                        "--ssid",
+                        "IoT-24",
+                        "--open-network",
+                        "--ack-open-ap",
+                    ]
+                )
+            self.assertEqual(rc_ni, 1)
+            self.assertIn("--mqtt-reset", err_buf.getvalue())
+
+            # 6. Interactive standalone mqtt-reset with 5 MACs resets in 2 waves [4, 1], pausing in between
+            mqtt_wave_calls: list[list[str]] = []
+
+            def fake_standalone_mqtt(macs: list[str], **kw: object) -> dict[str, mqtt_reset.MqttResetOutcome]:
+                mqtt_wave_calls.append(list(macs))
+                return {
+                    m: mqtt_reset.MqttResetOutcome(mac=m, status="reset_confirmed", fw_version="1.39.4")
+                    for m in macs
+                }
+
+            argv_m = ["mqtt-reset"]
+            for m in nine_macs[:5]:
+                argv_m.extend(["--mac", m])
+            with (
+                mock.patch.object(sys.stdin, "isatty", return_value=True),
+                mock.patch("builtins.input", return_value="") as mock_inp,
+                mock.patch.object(cli, "run_mqtt_reset_listener", side_effect=fake_standalone_mqtt),
+            ):
+                rc_m = cli.main(argv_m)
+            self.assertEqual(rc_m, 0)
+            self.assertEqual([len(w) for w in mqtt_wave_calls], [4, 1])
+            self.assertEqual(mock_inp.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

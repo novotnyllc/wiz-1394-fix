@@ -69,12 +69,19 @@ python3 wiz_fix_1394.py discover --cidr 192.0.2.0/24
 #    (Add --include-healthy to back up all 1.39.x bulbs instead of filtering.)
 python3 wiz_fix_1394.py backup --cidr 192.0.2.0/24 --backup-dir ./backups --watch 3900
 
-# 3. Put backed-up bulbs into Manual pairing (WiZConfig_XXXX), then provision ONLY those MACs:
+# 3. Provision all backed-up bulbs (automatically processed in waves of 4 by default):
 python3 wiz_fix_1394.py batch --backup-dir ./backups --cidr 192.0.2.0/24 --ssid "Your-IoT-2.4G" --return-ssid "YourHomeWiFi"
+
+#    Or combine with --mqtt-reset (with a temporary router TCP 8883 redirect) so each wave
+#    is only reset AFTER the previous wave is provisioned and confirmed back on LAN:
+python3 wiz_fix_1394.py fix --backup-dir ./backups --mqtt-reset
 
 # 4. Standalone stability verification:
 python3 wiz_fix_1394.py verify --backup-dir ./backups --duration 300
 ```
+
+> [!IMPORTANT]
+> **Automatic wave batching (`--batch-size 4` by default):** Each bulb's `WiZConfig_XXXX` SoftAP expires after **10 minutes** (after a ~60s Smart pairing phase), after which an unconfigured bulb exits pairing until power-cycled. When you pass more than 4 bulbs to `fix --backup-dir`, `batch`, or `mqtt-reset`, the tool automatically processes them in **waves of 4** — resetting or prompting for the next wave **only after the current wave finishes** (and stopping before touching later waves if a wave fails). Keep your computer in strong 2.4 GHz range of the room you are working on, especially for fixtures with inaccessible wall switches.
 
 *(Why not select bulbs by WiZ app name? Bulbs do not expose their app display name over local UDP `38899`; names live in WiZ Cloud / Home Assistant.)*
 
@@ -88,7 +95,7 @@ When an affected bulb shares a wall switch with many healthy lights, you have th
 | `wiz_fix_1394.py mqtt-reset` | No | No | Temporary router port-redirect or DNS override |
 | Delete single bulb in WiZ app / Pro Dashboard | No | Yes (wipes room/fades/remotes) | Bulb must be briefly online |
 
-**`mqtt-reset` only puts the target bulb(s) into pairing mode.** It does not provision Wi-Fi or complete recovery.
+**`mqtt-reset` only puts the target bulb(s) into pairing mode.** It does not provision Wi-Fi or complete recovery by itself — for multi-bulb hands-free recovery, pass `--mqtt-reset` directly to `fix --backup-dir <DIR>` (or `batch`) so the tool automatically resets and provisions in waves of `--batch-size 4` and never resets Wave 2 before Wave 1 is back on LAN. Keep your computer within strong 2.4 GHz range of the target room, especially for lights whose wall switches or breakers are hard to reach.
 
 1. Start the allowlisted listener (default timeout: **3,900s / 65 minutes** to cover a full sleep cycle; generates an ephemeral TLS cert, ignores non-target MACs, verifies `1.39.x` firmware in `syncInit`, and never logs or saves MQTT passwords):
    ```sh

@@ -25,6 +25,7 @@ from .validation import (
 )
 
 DEFAULT_MQTT_PORT = 8883
+DEFAULT_BATCH_SIZE = 4
 MAX_MQTT_PACKET_BYTES = 65536
 MAX_ACTIVE_CLIENTS = 32
 RESET_RPC_ID = 1
@@ -186,6 +187,7 @@ def run_mqtt_reset_listener(
     key_path: Path | None = None,
     sync_init_wait: float = 4.0,
     confirm_wait: float = 5.0,
+    max_batch: int = DEFAULT_BATCH_SIZE,
 ) -> dict[str, MqttResetOutcome]:
     """
     Listen for redirected WiZ Cloud MQTT TLS connections from allowlisted target MAC(s),
@@ -194,6 +196,8 @@ def run_mqtt_reset_listener(
     """
     if not target_macs:
         raise ValueError("At least one target --mac is required for mqtt-reset")
+    if isinstance(max_batch, bool) or max_batch < 1:
+        raise ValueError(f"--batch-size must be an integer >= 1, got {max_batch!r}")
     if not (1 <= listen_port <= 65535):
         raise ValueError(f"--listen-port must be in 1..65535, got {listen_port}")
     validate_positive_finite(timeout, "--timeout")
@@ -201,6 +205,13 @@ def run_mqtt_reset_listener(
     validate_positive_finite(confirm_wait, "confirm_wait")
 
     allowlist: set[str] = {normalize_mac(m) for m in target_macs}
+    if len(allowlist) > max_batch:
+        raise ValueError(
+            f"Refusing to reset {len(allowlist)} bulb(s) simultaneously (wave limit: {max_batch}). "
+            "Each bulb's WiZConfig_XXXX SoftAP expires after 10 minutes; resetting too many bulbs at "
+            "once risks leaving later bulbs unconfigured after pairing closes. Use smaller waves "
+            "(<= 4 nearby bulbs at a time) or pass --batch-size N."
+        )
     lock = threading.Lock()
     outcomes: dict[str, MqttResetOutcome] = {}
     in_progress: set[str] = set()

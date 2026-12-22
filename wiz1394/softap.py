@@ -195,40 +195,61 @@ def softap_http_request(
     )
 
 
-def complete_provision_over_lan(ip: str, expected_mac: str) -> bool:
+def complete_provision_over_lan(
+    ip: str,
+    expected_mac: str,
+    *,
+    attempts: int = 4,
+    retry_delay: float = 2.0,
+) -> bool:
     """
     LAN fallback for bulbs whose SoftAP POST /complete timed out after joining LAN
     (status==5, e.g., due to ESP32-C3 STA+AP channel hopping).
 
     Verifies exact station MAC and status==5 on http://<lan-ip>/device before sending
-    POST /complete. Returns True if /complete returned HTTP 200, False if the bulb
-    already exited SoftAP HTTP mode. Raises WizIdentityError on MAC mismatch.
+    POST /complete. Retries transient post-Wi-Fi-restore transport/timeout failures so
+    OS routing/ARP has time to settle. Returns True if /complete returned HTTP 200,
+    False if the bulb already exited SoftAP HTTP mode. Raises WizIdentityError on MAC
+    mismatch.
     """
     valid_ip = validate_unicast_ipv4(ip)
     addr = ipaddress.IPv4Address(valid_ip)
     if addr.is_global or not addr.is_private or addr in SOFTAP_NETWORK:
         raise ValueError(f"Refusing LAN /complete to non-local or SoftAP IP: {valid_ip!r}")
     norm_mac = normalize_mac(expected_mac)
+    total_attempts = max(1, attempts)
 
-    try:
-        info = _wiz_http_request(valid_ip, SOFTAP_PORT, "GET", "/device", timeout=4.0, expect_json=True)
-    except (WizTransportError, WizTimeoutError, WizHttpStatusError, WizMalformedReplyError):
-        return False
+    for attempt in range(total_attempts):
+        try:
+            info = _wiz_http_request(valid_ip, SOFTAP_PORT, "GET", "/device", timeout=4.0, expect_json=True)
+        except (WizHttpStatusError, WizMalformedReplyError):
+            return False
+        except (WizTransportError, WizTimeoutError):
+            if attempt + 1 < total_attempts:
+                time.sleep(retry_delay)
+                continue
+            return False
 
-    seen_mac = parse_softap_mac(info)
-    if seen_mac != norm_mac:
-        raise WizIdentityError(
-            f"LAN HTTP /device at {valid_ip} reported MAC {format_mac_label(seen_mac)}, "
-            f"expected {format_mac_label(norm_mac)}. Refusing to send /complete."
-        )
-    if info.get("status") != 5:
-        return False
+        seen_mac = parse_softap_mac(info)
+        if seen_mac != norm_mac:
+            raise WizIdentityError(
+                f"LAN HTTP /device at {valid_ip} reported MAC {format_mac_label(seen_mac)}, "
+                f"expected {format_mac_label(norm_mac)}. Refusing to send /complete."
+            )
+        if info.get("status") != 5:
+            return False
 
-    try:
-        _wiz_http_request(valid_ip, SOFTAP_PORT, "POST", "/complete", body={}, timeout=6.0, expect_json=False)
-        return True
-    except (WizTransportError, WizTimeoutError, WizHttpStatusError, WizMalformedReplyError):
-        return False
+        try:
+            _wiz_http_request(valid_ip, SOFTAP_PORT, "POST", "/complete", body={}, timeout=6.0, expect_json=False)
+            return True
+        except (WizHttpStatusError, WizMalformedReplyError):
+            return False
+        except (WizTransportError, WizTimeoutError):
+            if attempt + 1 < total_attempts:
+                time.sleep(retry_delay)
+                continue
+            return False
+    return False
 
 
 def parse_softap_mac(info: dict[str, Any]) -> str:
@@ -532,6 +553,7 @@ def run_auto_softap_provisioning(
     max_count: int | None = None,
     idle_timeout: float = 30.0,
     allow_other_fw: bool = False,
+    warn_large_batch: int | None = None,
 ) -> SweepResult:
     """
     Unified hands-free automatic SoftAP coordinator.
@@ -564,6 +586,7 @@ def run_auto_softap_provisioning(
     sweep_error: str | None = None
     last_activity: float | None = None
     last_unresolved_ssids: list[str] = []
+    warned_large_open_batch = False
 
     deadline = time.monotonic() + wait_timeout
     if open_mode:
@@ -617,6 +640,17 @@ def run_auto_softap_provisioning(
                     matching = filter_candidate_wizconfig_ssids(scanned, [], include_all_wizconfig=True)
                     unresolved = [s for s in matching if s not in resolved_ssids]
                     last_unresolved_ssids = unresolved
+                    if (
+                        warn_large_batch is not None
+                        and not warned_large_open_batch
+                        and len(unresolved) > warn_large_batch
+                    ):
+                        warned_large_open_batch = True
+                        print(
+                            f"[!] Warning: detected {len(unresolved)} WiZConfig_XXXX AP(s) at once "
+                            f"(recommended <= {warn_large_batch} per 10-minute SoftAP window). "
+                            "Continuing so already-reset bulbs are not left unconfigured."
+                        )
                     candidates = [s for s in unresolved if cooldown_until.get(s, 0.0) <= now]
                 else:
                     matching = filter_candidate_wizconfig_ssids(
