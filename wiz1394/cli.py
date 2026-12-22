@@ -9,6 +9,7 @@ import re
 import shlex
 import stat
 import sys
+import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -27,6 +28,7 @@ from .softap import (
     ProvisionOutcome,
     ProvisionStatus,
     check_softap_address_conflict,
+    complete_provision_over_lan,
     run_auto_softap_provisioning,
     run_manual_softap_provisioning,
 )
@@ -1104,9 +1106,44 @@ def _finalize_provisioned_targets(
     final: dict[str, ProvisionOutcome] = dict(outcomes)
     verify_list: list[VerifyTarget] = []
 
+    # LAN /complete fallback for bulbs whose SoftAP POST /complete timed out after status==5
+    # (common on ESP32-C3 when SoftAP hops channels to match the newly joined LAN AP).
+    unconfirmed_with_ip = [
+        (mac, out)
+        for mac, out in final.items()
+        if out.status == ProvisionStatus.COMMIT_UNCONFIRMED and out.ip
+    ]
+    if unconfirmed_with_ip:
+        completed_any = False
+
+        def _complete_lan_one(mac: str, ip: str) -> tuple[str, str, bool, WizError | None]:
+            try:
+                return mac, ip, complete_provision_over_lan(ip, mac), None
+            except WizError as exc:
+                return mac, ip, False, exc
+
+        workers_c = max(1, min(8, len(unconfirmed_with_ip)))
+        with ThreadPoolExecutor(max_workers=workers_c) as pool:
+            futs_c = [pool.submit(_complete_lan_one, m, o.ip or "") for m, o in unconfirmed_with_ip]
+            for fut in as_completed(futs_c):
+                mac, ip, ok_lan, exc = fut.result()
+                if exc is not None:
+                    final[mac] = final[mac].with_update(
+                        status=ProvisionStatus.VERIFY_FAILED, error=str(exc)
+                    )
+                    print(f"[!] {format_mac_label(mac)}: {exc}")
+                elif ok_lan:
+                    completed_any = True
+                    final[mac] = final[mac].with_update(
+                        status=ProvisionStatus.PROVISIONED, error=None
+                    )
+                    print(f"[+] Completed commit over LAN for {format_mac_label(mac)} ({ip}) (HTTP 200).")
+        if completed_any:
+            time.sleep(3.0)
+
     discoverable = [
         (mac, out)
-        for mac, out in outcomes.items()
+        for mac, out in final.items()
         if out.status in (ProvisionStatus.PROVISIONED, ProvisionStatus.COMMIT_UNCONFIRMED)
     ]
 

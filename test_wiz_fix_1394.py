@@ -2437,6 +2437,74 @@ class TestVerificationAndCli(unittest.TestCase):
         self.assertEqual(result_box3[TEST_MAC_2].status, "error")
         self.assertFalse(result_box3[TEST_MAC_2].ok)
 
+    def test_lan_complete_fallback_and_redacted_same_subnet_restore(self) -> None:
+        # 1. complete_provision_over_lan rejects global and SoftAP IPs
+        with self.assertRaises(ValueError):
+            softap.complete_provision_over_lan("8.8.8.8", TEST_MAC_1)
+        with self.assertRaises(ValueError):
+            softap.complete_provision_over_lan("192.168.56.1", TEST_MAC_1)
+
+        # 2. MAC mismatch raises WizIdentityError and never sends POST /complete
+        sent_methods: list[tuple[str, str]] = []
+
+        def fake_http_mismatch(host: str, port: int, method: str, path: str, **kw: object) -> dict:
+            sent_methods.append((method, path))
+            return {"mac": TEST_MAC_2, "fw": "1.39.4", "status": 5}
+
+        with mock.patch.object(softap, "_wiz_http_request", side_effect=fake_http_mismatch):
+            with self.assertRaises(errors.WizIdentityError):
+                softap.complete_provision_over_lan(TEST_IP_1, TEST_MAC_1)
+        self.assertEqual(sent_methods, [("GET", "/device")])
+
+        # 3. Matching MAC + status==5 sends POST /complete and returns True
+        sent_ok: list[tuple[str, str]] = []
+
+        def fake_http_ok(host: str, port: int, method: str, path: str, **kw: object) -> dict:
+            sent_ok.append((method, path))
+            if method == "GET":
+                return {"mac": TEST_MAC_1, "fw": "1.39.4", "status": 5}
+            return {}
+
+        with mock.patch.object(softap, "_wiz_http_request", side_effect=fake_http_ok):
+            self.assertTrue(softap.complete_provision_over_lan(TEST_IP_1, TEST_MAC_1))
+        self.assertEqual(sent_ok, [("GET", "/device"), ("POST", "/complete")])
+
+        # 4. _finalize_provisioned_targets upgrades COMMIT_UNCONFIRMED -> PROVISIONED via LAN /complete
+        t1 = backup.ProvisionTarget(TEST_MAC_1, TEST_HOME_ID, "eu", TEST_IP_1, Path("b1.json"))
+        out1 = softap.ProvisionOutcome(
+            TEST_MAC_1, softap.ProvisionStatus.COMMIT_UNCONFIRMED, ip=TEST_IP_1, error="unconfirmed"
+        )
+        with (
+            mock.patch.object(cli, "complete_provision_over_lan", return_value=True) as mock_lan_c,
+            mock.patch.object(
+                cli,
+                "discover_bulb_by_mac",
+                return_value=(
+                    TEST_IP_1,
+                    {"mac": TEST_MAC_1, "fwVersion": "1.39.4", "homeId": TEST_HOME_ID, "rgn": "eu"},
+                ),
+            ),
+            mock.patch("time.sleep"),
+        ):
+            rc = cli._finalize_provisioned_targets(
+                {TEST_MAC_1: t1},
+                {TEST_MAC_1: out1},
+                cidr="192.0.2.0/24",
+                broadcast=None,
+                verify_seconds=0,
+            )
+        self.assertEqual(rc, 0)
+        mock_lan_c.assert_called_once_with(TEST_IP_1, TEST_MAC_1)
+
+        # 5. Redacted SSID restore after fallback: same /24 passes, different /24 still rejected
+        ctrl_same = wifi.MacOSWifiController(interface="en0", return_target="HomeNet")
+        ctrl_same._initial_lan_ip = "192.0.2.42"
+        ctrl_same._explicit_restore_succeeded = False
+        with mock.patch.object(ctrl_same, "get_current_ssid", return_value=None):
+            ctrl_same._verify_restored_association("192.0.2.99")  # same /24 -> OK
+            with self.assertRaises(errors.WizWifiError):
+                ctrl_same._verify_restored_association("198.51.100.10")  # different /24 -> rejected
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import http.client
+import ipaddress
 import json
 import socket
 import sys
@@ -31,7 +32,12 @@ from .validation import (
     validate_positive_finite,
     validate_unicast_ipv4,
 )
-from .wifi import WifiController, filter_candidate_wizconfig_ssids, is_softap_client_ip
+from .wifi import (
+    SOFTAP_NETWORK,
+    WifiController,
+    filter_candidate_wizconfig_ssids,
+    is_softap_client_ip,
+)
 
 SOFTAP_HOST = "192.168.56.1"
 SOFTAP_PORT = 80
@@ -100,7 +106,9 @@ def check_softap_address_conflict() -> str | None:
         sock.close()
 
 
-def softap_http_request(
+def _wiz_http_request(
+    host: str,
+    port: int,
     method: str,
     path: str,
     body: dict[str, Any] | None = None,
@@ -108,7 +116,7 @@ def softap_http_request(
     expect_json: bool = True,
 ) -> dict[str, Any]:
     """
-    Fixed-host HTTP/1.1 request to http://192.168.56.1:80 using http.client.HTTPConnection:
+    Direct HTTP/1.1 request to a single local bulb IP using http.client.HTTPConnection:
       - Never uses environment HTTP proxies.
       - Never follows 3xx redirects.
       - Bounds response read to MAX_HTTP_BODY_BYTES.
@@ -117,12 +125,12 @@ def softap_http_request(
     if not path.startswith("/"):
         raise ValueError(f"SoftAP path must start with '/': {path!r}")
     payload = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Host": SOFTAP_HOST, "Accept": "application/json", "Connection": "close"}
+    headers = {"Host": host, "Accept": "application/json", "Connection": "close"}
     if payload is not None:
         headers["Content-Type"] = "application/json"
         headers["Content-Length"] = str(len(payload))
 
-    conn = http.client.HTTPConnection(SOFTAP_HOST, SOFTAP_PORT, timeout=timeout)
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
     sent = False
     try:
         conn.request(method, path, body=payload, headers=headers)
@@ -166,6 +174,61 @@ def softap_http_request(
             raise WizMalformedReplyError(f"SoftAP {method} {path} returned non-object JSON")
         return {}
     return parsed
+
+
+def softap_http_request(
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+    timeout: float = 5.0,
+    expect_json: bool = True,
+) -> dict[str, Any]:
+    """Fixed-host HTTP/1.1 request to http://192.168.56.1:80."""
+    return _wiz_http_request(
+        SOFTAP_HOST,
+        SOFTAP_PORT,
+        method,
+        path,
+        body=body,
+        timeout=timeout,
+        expect_json=expect_json,
+    )
+
+
+def complete_provision_over_lan(ip: str, expected_mac: str) -> bool:
+    """
+    LAN fallback for bulbs whose SoftAP POST /complete timed out after joining LAN
+    (status==5, e.g., due to ESP32-C3 STA+AP channel hopping).
+
+    Verifies exact station MAC and status==5 on http://<lan-ip>/device before sending
+    POST /complete. Returns True if /complete returned HTTP 200, False if the bulb
+    already exited SoftAP HTTP mode. Raises WizIdentityError on MAC mismatch.
+    """
+    valid_ip = validate_unicast_ipv4(ip)
+    addr = ipaddress.IPv4Address(valid_ip)
+    if addr.is_global or not addr.is_private or addr in SOFTAP_NETWORK:
+        raise ValueError(f"Refusing LAN /complete to non-local or SoftAP IP: {valid_ip!r}")
+    norm_mac = normalize_mac(expected_mac)
+
+    try:
+        info = _wiz_http_request(valid_ip, SOFTAP_PORT, "GET", "/device", timeout=4.0, expect_json=True)
+    except (WizTransportError, WizTimeoutError, WizHttpStatusError, WizMalformedReplyError):
+        return False
+
+    seen_mac = parse_softap_mac(info)
+    if seen_mac != norm_mac:
+        raise WizIdentityError(
+            f"LAN HTTP /device at {valid_ip} reported MAC {format_mac_label(seen_mac)}, "
+            f"expected {format_mac_label(norm_mac)}. Refusing to send /complete."
+        )
+    if info.get("status") != 5:
+        return False
+
+    try:
+        _wiz_http_request(valid_ip, SOFTAP_PORT, "POST", "/complete", body={}, timeout=6.0, expect_json=False)
+        return True
+    except (WizTransportError, WizTimeoutError, WizHttpStatusError, WizMalformedReplyError):
+        return False
 
 
 def parse_softap_mac(info: dict[str, Any]) -> str:

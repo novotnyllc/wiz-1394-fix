@@ -259,6 +259,7 @@ class WifiController(ABC):
         self._switched = False
         self._expected_softap_ssid: str | None = None
         self._explicit_restore_succeeded = False
+        self._initial_lan_ip: str | None = None
 
     @abstractmethod
     def preflight(self) -> str:
@@ -287,7 +288,7 @@ class WifiController(ABC):
     def _cleanup_temporary_profiles(self) -> None:
         """Delete any temporary SoftAP profiles created during this session."""
 
-    def _verify_restored_association(self) -> None:
+    def _verify_restored_association(self, restored_ip: str | None = None) -> None:
         """Raise WizWifiError if the restored association is wrong or unverified after fallback."""
         cur = self.get_current_ssid()
         if cur is not None and self.return_target is not None and cur != self.return_target:
@@ -295,6 +296,18 @@ class WifiController(ABC):
                 f"Restored Wi-Fi on {self.interface} joined a different network than requested."
             )
         if cur is None and not self._explicit_restore_succeeded:
+            if self._initial_lan_ip is not None and restored_ip is not None:
+                try:
+                    orig_net = ipaddress.IPv4Network(f"{self._initial_lan_ip}/24", strict=False)
+                    new_net = ipaddress.IPv4Network(f"{restored_ip}/24", strict=False)
+                except ValueError:
+                    orig_net = new_net = None
+                if orig_net is not None and orig_net == new_net:
+                    print(
+                        f"[*] Restored LAN IP {restored_ip} in original /24 via OS preferred-network "
+                        "fallback (SSID redacted by OS)."
+                    )
+                    return
             raise WizWifiError(
                 f"Restored a LAN IP on {self.interface} via fallback, but active SSID is redacted "
                 "so restored network identity could not be verified. Check your Wi-Fi network."
@@ -343,11 +356,11 @@ class WifiController(ABC):
         while time.monotonic() < deadline:
             ip = self.get_interface_ipv4()
             if is_lan_client_ip(ip):
-                self._verify_restored_association()
+                assert ip is not None
+                self._verify_restored_association(ip)
                 self._cleanup_temporary_profiles()
                 self._switched = False
                 self._expected_softap_ssid = None
-                assert ip is not None
                 return ip
             time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
 
@@ -486,6 +499,8 @@ class MacOSWifiController(WifiController):
                 f"Interface {self.interface} currently has IP {cur_ip} in {SOFTAP_NETWORK}. "
                 "Connect to your normal LAN (not 192.168.56.0/24) before running --auto-wifi."
             )
+        if is_lan_client_ip(cur_ip):
+            self._initial_lan_ip = cur_ip
 
         # Live scan check proves CoreWLAN works and Location Services isn't redacting all SSIDs.
         scan_data = self._scan_raw()
@@ -673,6 +688,8 @@ class LinuxWifiController(WifiController):
                 f"Interface {self.interface} currently has IP {cur_ip} in {SOFTAP_NETWORK}. "
                 "Connect to your normal LAN (not 192.168.56.0/24) before running --auto-wifi."
             )
+        if is_lan_client_ip(cur_ip):
+            self._initial_lan_ip = cur_ip
 
         # Always capture the active connection UUID as a fallback even if --return-ssid is given.
         self._active_nm_uuid = self._detect_active_connection_uuid()
@@ -776,7 +793,7 @@ class LinuxWifiController(WifiController):
 
         raise WizWifiError(f"nmcli failed to restore {self.interface}: {last_err}")
 
-    def _verify_restored_association(self) -> None:
+    def _verify_restored_association(self, restored_ip: str | None = None) -> None:
         cur_uuid = self._detect_active_connection_uuid()
         expected = [u for u in (self._return_nm_uuid, self._active_nm_uuid) if u]
         if cur_uuid is None:
